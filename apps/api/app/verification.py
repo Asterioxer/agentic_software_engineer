@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -117,6 +118,69 @@ def verify_syntax(target: Path, step_id: str | None = None) -> VerificationResul
                 timestamp=ts,
             )
 
+    if suffix in {".js", ".jsx", ".ts", ".tsx"}:
+        # Verify balanced structural delimiters outside string literals and comments
+        stack: list[str] = []
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        closing = {")": "(", "]": "[", "}": "{"}
+        in_str: str | None = None
+        escaped = False
+        i = 0
+        length = len(content)
+        syntax_err: str | None = None
+        while i < length:
+            ch = content[i]
+            nxt = content[i + 1] if i + 1 < length else ""
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                nl = content.find("\n", i)
+                i = length if nl == -1 else nl + 1
+                continue
+            if ch == "/" and nxt == "*":
+                end_blk = content.find("*/", i + 2)
+                if end_blk == -1:
+                    syntax_err = "Unterminated block comment /*"
+                    break
+                i = end_blk + 2
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch in pairs:
+                stack.append(ch)
+            elif ch in closing:
+                if not stack or stack[-1] != closing[ch]:
+                    syntax_err = f"Unmatched closing '{ch}'"
+                    break
+                stack.pop()
+            i += 1
+        if not syntax_err and in_str and in_str != "`":
+            syntax_err = f"Unterminated string literal ({in_str})"
+        elif not syntax_err and stack:
+            syntax_err = f"Unclosed delimiter '{stack[-1]}'"
+
+        return VerificationResult(
+            check=f"syntax:{target.name}",
+            passed=syntax_err is None,
+            detail=(
+                f"JS/TS structural syntax validation passed for {target.name}."
+                if syntax_err is None
+                else f"Syntax error in {target.name}: {syntax_err}"
+            ),
+            step_id=step_id,
+            category="syntax",
+            expected="Valid balanced JS/TS structure",
+            actual="Balanced syntax" if syntax_err is None else syntax_err,
+            timestamp=ts,
+        )
+
     return None
 
 
@@ -124,23 +188,34 @@ def verify_proof_of_test(target: Path, step_id: str | None = None) -> Verificati
     """Verify that a test file contains actual, executable test definitions."""
     name = target.name.lower()
     ts = _utc_now_iso()
-    if not (name.startswith("test_") or name.endswith("_test.py")):
+    is_js_test = any(
+        name.endswith(ext)
+        for ext in (".test.ts", ".test.tsx", ".test.js", ".spec.ts", ".spec.tsx", ".spec.js")
+    )
+    is_py_test = name.startswith("test_") or name.endswith("_test.py")
+    if not (is_py_test or is_js_test):
         return None
 
     try:
         content = target.read_text(encoding="utf-8")
-        tree = ast.parse(content, filename=str(target))
-    except (SyntaxError, OSError, ValueError):
-        # Syntax issues will be caught by verify_syntax
+    except (OSError, ValueError):
         return None
 
     test_count = 0
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name.startswith("test_")
-        ) or (isinstance(node, ast.ClassDef) and node.name.startswith("Test")):
-            test_count += 1
+    if is_py_test:
+        try:
+            tree = ast.parse(content, filename=str(target))
+        except SyntaxError:
+            # Syntax issues will be caught by verify_syntax
+            return None
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name.startswith("test_")
+            ) or (isinstance(node, ast.ClassDef) and node.name.startswith("Test")):
+                test_count += 1
+    else:
+        test_count = len(re.findall(r"\b(?:it|test)\s*\(", content))
 
     if test_count == 0:
         return VerificationResult(

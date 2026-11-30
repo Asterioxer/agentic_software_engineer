@@ -25,14 +25,17 @@ from .domain import (
     VerificationResult,
 )
 from .execution import WorkspaceAction, WorkspaceExecutor, compute_file_hash
+from .llm.factory import get_model_client
 from .patch import parse_unified_diff
 from .planner import plan_with_repository
 from .policy import ToolPolicy
 from .reflection import classify_failure, reflect
+from .repository_service import summarize_repository
 from .self_correction import SelfCorrectionEngine
 from .store import RunStore, get_default_store
 from .telemetry import get_event_bus
 from .tools import ToolRegistry
+from .worktree import WorktreeError, WorktreeManager
 
 
 def compute_plan_fingerprint(plan: list[PlanStep], diff_text: str | None = None) -> str:
@@ -63,8 +66,10 @@ def extract_proposed_diff(plan: list[PlanStep], repo_root: str | None = None) ->
             path = str(step.inputs["path"])
             new_content = str(step.inputs["content"])
             diffs.append(f"--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+{new_content}")
-        elif step.tool == "workspace.patch" and step.inputs.get("patch"):
-            diffs.append(str(step.inputs["patch"]))
+        elif step.tool == "workspace.patch":
+            raw_patch = step.inputs.get("diff") or step.inputs.get("patch")
+            if raw_patch:
+                diffs.append(str(raw_patch))
     return "\n".join(diffs)
 
 
@@ -74,14 +79,16 @@ def extract_target_files(plan: list[PlanStep]) -> list[str]:
     for step in plan:
         if step.tool == "workspace.plan" and step.inputs.get("path"):
             targets.add(str(step.inputs["path"]).replace("\\", "/"))
-        elif step.tool == "workspace.patch" and step.inputs.get("patch"):
-            try:
-                for p in parse_unified_diff(str(step.inputs["patch"])):
-                    for path_str in (p.target_path, p.source_path):
-                        if path_str and path_str != "/dev/null":
-                            targets.add(path_str.replace("\\", "/"))
-            except (ValueError, TypeError, KeyError):
-                continue
+        elif step.tool == "workspace.patch":
+            raw_patch = step.inputs.get("diff") or step.inputs.get("patch")
+            if raw_patch:
+                try:
+                    for p in parse_unified_diff(str(raw_patch)):
+                        for path_str in (p.target_path, p.source_path):
+                            if path_str and path_str != "/dev/null":
+                                targets.add(path_str.replace("\\", "/"))
+                except (ValueError, TypeError, KeyError):
+                    continue
         elif step.inputs.get("path"):
             targets.add(str(step.inputs["path"]).replace("\\", "/"))
         elif step.inputs.get("file"):
@@ -139,7 +146,12 @@ class AgentRun:
             status=RunStatus.INTAKE,
             max_retries=self.max_retries,
         )
-        self.correction_engine = SelfCorrectionEngine()
+        configured_client = (
+            get_model_client(provider=task.model_provider, model=task.model_name)
+            if (task.model_provider or task.model_name)
+            else None
+        )
+        self.correction_engine = SelfCorrectionEngine(model_client=configured_client)
 
     def _emit(self, status: RunStatus, message: str) -> None:
         event = RunEvent(sequence=len(self.events) + 1, status=status, message=message)
@@ -231,7 +243,8 @@ class AgentRun:
         if self.retry_count >= self.max_retries:
             return False
 
-        repo_root = Path(self.task.repository or ".").resolve()
+        effective_repo = self.checkpoint.worktree_path or self.task.repository or "."
+        repo_root = Path(effective_repo).resolve()
         repaired = False
 
         for r in failing_results:
@@ -239,7 +252,11 @@ class AgentRun:
                 plan = self.correction_engine.generate_corrective_plan(
                     failing_check=r.check,
                     error_detail=r.detail,
-                    workspace_root=self.task.repository or ".",
+                    workspace_root=effective_repo,
+                    guidance=list(self.checkpoint.operator_guidance),
+                    candidate_targets=(
+                        extract_target_files(self.checkpoint.plan) or list(self.task.target_files)
+                    ),
                 )
                 if plan.is_loop:
                     self._emit(
@@ -256,6 +273,10 @@ class AgentRun:
 
                 if plan.approved and plan.proposed_code is not None and plan.target_file:
                     target_path = (repo_root / plan.target_file).resolve()
+                    try:
+                        target_path.relative_to(repo_root)
+                    except ValueError:
+                        return False
                     self.retry_count += 1
                     self.checkpoint.retry_count = self.retry_count
                     self._emit(
@@ -264,6 +285,13 @@ class AgentRun:
                     )
                     if not self.task.dry_run:
                         target_path.write_text(plan.proposed_code, encoding="utf-8")
+                    # Reset test/verification steps so re-execution verifies updated files cleanly
+                    for idx_s, s in enumerate(self.checkpoint.plan):
+                        if s.tool in ("verification.run", "command.run"):
+                            s.status = StepStatus.PENDING
+                            self.checkpoint.current_step_index = min(
+                                self.checkpoint.current_step_index, idx_s
+                            )
                     repaired = True
                     break
 
@@ -291,10 +319,40 @@ class AgentRun:
             self._save_checkpoint()
             return self._build_response(RunStatus.RECONCILIATION_REQUIRED)
 
+        # Optional Ephemeral Worktree Isolation
+        if (
+            self.task.use_worktree
+            and not self.task.dry_run
+            and self.task.repository
+            and not self.checkpoint.worktree_path
+            and not self.checkpoint.plan
+        ):
+            wt_mgr = WorktreeManager(self.task.repository)
+            if wt_mgr.is_git_repository():
+                try:
+                    wt_path = wt_mgr.create_worktree(self.run_id)
+                    self.checkpoint.worktree_path = str(wt_path)
+                    self.checkpoint.worktree_branch = f"agent/{self.run_id}"
+                    self._emit(
+                        RunStatus.PLANNING,
+                        f"Isolated execution in ephemeral git worktree ({self.checkpoint.worktree_branch}).",
+                    )
+                    self._save_checkpoint()
+                except WorktreeError as exc:
+                    self._emit(
+                        RunStatus.PLANNING, f"Worktree creation skipped ({exc}); using workspace."
+                    )
+
+        effective_repo = self.checkpoint.worktree_path or self.task.repository
+
         # Step 1: Planning (or restoring existing plan)
         if not self.checkpoint.plan:
             try:
-                plan, repository = plan_with_repository(self.task)
+                plan, repository = plan_with_repository(
+                    self.task,
+                    repository_override=effective_repo,
+                    guidance=list(self.checkpoint.operator_guidance),
+                )
                 self.checkpoint.plan = plan
                 self.checkpoint.repository_summary = repository
             except ValueError as exc:
@@ -308,6 +366,12 @@ class AgentRun:
         else:
             plan = self.checkpoint.plan
             repository = self.checkpoint.repository_summary
+            if repository is None and effective_repo:
+                try:
+                    repository = summarize_repository(effective_repo)
+                    self.checkpoint.repository_summary = repository
+                except ValueError:
+                    repository = None
 
         self._emit(RunStatus.EXECUTING, "Executing declared tools.")
         self._save_checkpoint()
@@ -362,15 +426,13 @@ class AgentRun:
                 continue
 
             # Approval check for non-dry-run mutations
-            diff_text = extract_proposed_diff(plan, self.task.repository)
+            diff_text = extract_proposed_diff(plan, effective_repo)
             fingerprint = compute_plan_fingerprint(plan, diff_text=diff_text)
             now_iso = datetime.now(UTC).isoformat()
 
             if step.requires_approval and not auto_approved and not self.task.auto_approve:
                 target_files = extract_target_files(plan)
-                pre_state_hash = compute_workspace_pre_state_hash(
-                    target_files, self.task.repository
-                )
+                pre_state_hash = compute_workspace_pre_state_hash(target_files, effective_repo)
                 expires_at = (datetime.now(UTC) + timedelta(seconds=3600)).isoformat()
                 self.checkpoint.approval_request = ApprovalRequest(
                     plan_fingerprint=fingerprint,
@@ -446,7 +508,7 @@ class AgentRun:
                 if self.checkpoint.approval_request.workspace_pre_state_hash is not None:
                     current_pre_state = compute_workspace_pre_state_hash(
                         self.checkpoint.approval_request.target_files,
-                        self.task.repository,
+                        effective_repo,
                     )
                     if (
                         current_pre_state
@@ -473,8 +535,8 @@ class AgentRun:
 
             # Tool call policy authorization
             tool_args = dict(step.inputs)
-            if "repository" not in tool_args:
-                tool_args["repository"] = self.task.repository
+            if self.checkpoint.worktree_path or "repository" not in tool_args:
+                tool_args["repository"] = effective_repo
             call = ToolCall(tool=step.tool, arguments=tool_args)
             decision = self.policy.authorize(call)
 
@@ -525,7 +587,7 @@ class AgentRun:
             pre_hash = None
             post_hash = None
             if step.tool == "workspace.plan":
-                repo_root = str(self.task.repository or ".")
+                repo_root = str(effective_repo or ".")
                 temp_executor = WorkspaceExecutor(
                     repo_root, dry_run=bool(tool_args.get("dry_run", True))
                 )
@@ -587,11 +649,26 @@ class AgentRun:
                 )
                 try:
                     output, record = self.registry.execute_guarded(step.tool, tool_args)
-                    if output.get("exit_code") not in (0, None) and not output.get("applied", True):
-                        error_detail = output.get("stderr") or output.get(
-                            "detail", "Non-zero exit code"
+                    if output.get("timed_out"):
+                        raise TimeoutError(
+                            f"Command '{tool_args.get('command_id', step.tool)}' timed out."
                         )
-                        raise RuntimeError(error_detail)
+                    if output.get("exit_code") not in (0, None):
+                        error_detail = (
+                            output.get("stderr")
+                            or output.get("stdout")
+                            or output.get("detail")
+                            or "Non-zero exit code"
+                        )
+                        raise RuntimeError(str(error_detail)[-1500:])
+                    if output.get("error"):
+                        raise RuntimeError(str(output["error"]))
+                    if (
+                        step.tool == "workspace.patch"
+                        and not tool_args.get("dry_run", True)
+                        and not output.get("applied", False)
+                    ):
+                        raise RuntimeError(str(output.get("detail") or "Patch application failed."))
                     step.output = output
                     step.status = StepStatus.COMPLETED
                     self.tool_results.append({"tool": step.tool, "result": output})
@@ -622,6 +699,47 @@ class AgentRun:
                     )
 
                     if diagnosis.recoverable and self.retry_count < self.max_retries:
+                        if step.tool == "command.run" and not self.task.dry_run and effective_repo:
+                            c_plan = self.correction_engine.generate_corrective_plan(
+                                failing_check=f"command:{tool_args.get('command_id', 'command.run')}",
+                                error_detail=str(exc),
+                                workspace_root=effective_repo,
+                                test_output=str(exc),
+                                guidance=list(self.checkpoint.operator_guidance),
+                                candidate_targets=(
+                                    extract_target_files(self.checkpoint.plan)
+                                    or list(self.task.target_files)
+                                ),
+                            )
+                            if c_plan.is_loop:
+                                step.status = StepStatus.FAILED
+                                self.checkpoint.failure_diagnosis = FailureDiagnosis(
+                                    category=FailureCategory.STRATEGY_LOOP,
+                                    message="Strategy loop detected during test repair.",
+                                    recoverable=False,
+                                    suggested_recovery="Review failing test tracebacks manually.",
+                                )
+                                self._emit(
+                                    RunStatus.FAILED,
+                                    "Strategy loop detected during command repair.",
+                                )
+                                self._save_checkpoint()
+                                return self._build_response(RunStatus.FAILED)
+                            if c_plan.approved and c_plan.proposed_code and c_plan.target_file:
+                                resolved_repo_root = Path(effective_repo).resolve()
+                                target_path = (resolved_repo_root / c_plan.target_file).resolve()
+                                try:
+                                    target_path.relative_to(resolved_repo_root)
+                                    if not target_path.is_symlink():
+                                        target_path.write_text(
+                                            c_plan.proposed_code, encoding="utf-8"
+                                        )
+                                        self._emit(
+                                            RunStatus.REFLECTING,
+                                            f"Self-corrected {c_plan.target_file} after {tool_args.get('command_id')} failure.",
+                                        )
+                                except ValueError:
+                                    pass
                         self.retry_count += 1
                         self.checkpoint.retry_count = self.retry_count
                         self._emit(
@@ -674,7 +792,11 @@ class AgentRun:
         ]
 
         verification_tool = next(
-            (item["result"] for item in self.tool_results if item["tool"] == "verification.run"),
+            (
+                item["result"]
+                for item in reversed(self.tool_results)
+                if item["tool"] == "verification.run"
+            ),
             None,
         )
         if isinstance(verification_tool, dict):
@@ -727,6 +849,14 @@ class AgentRun:
                 if self.checkpoint.failure_diagnosis
                 else None
             ),
+            "approval_request": (
+                self.checkpoint.approval_request.model_dump()
+                if self.checkpoint.approval_request
+                else None
+            ),
+            "operator_guidance": list(self.checkpoint.operator_guidance),
+            "worktree_path": self.checkpoint.worktree_path,
+            "worktree_branch": self.checkpoint.worktree_branch,
             "checkpoint": self.checkpoint.model_dump(),
             "operations": [
                 op.model_dump() for op in self.store.list_operations_for_run(self.run_id)
@@ -842,7 +972,7 @@ def resume_run(
         ):
             current_pre_state = compute_workspace_pre_state_hash(
                 checkpoint.approval_request.target_files,
-                checkpoint.task.repository,
+                checkpoint.worktree_path or checkpoint.task.repository,
             )
             if current_pre_state != checkpoint.approval_request.workspace_pre_state_hash:
                 checkpoint.approval_request.invalidated = True

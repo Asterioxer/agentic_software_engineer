@@ -9,6 +9,7 @@ IGNORED_DIRS = frozenset(
     {
         ".git",
         ".next",
+        ".agent_worktrees",
         "node_modules",
         "__pycache__",
         ".venv",
@@ -21,6 +22,32 @@ IGNORED_DIRS = frozenset(
 )
 
 MAX_FILE_BYTES = 100_000  # Skip reading excessively large files (>100KB) into context
+
+BINARY_EXTENSIONS = frozenset(
+    {
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".pyc",
+        ".pyo",
+        ".pyd",
+        ".so",
+        ".dll",
+        ".exe",
+        ".bin",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".whl",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -104,6 +131,11 @@ def retrieve_relevant_context(
         if not file_path.is_file():
             continue
         if any(part in IGNORED_DIRS for part in file_path.parts):
+            continue
+        lower_name = file_path.name.lower()
+        if file_path.suffix.lower() in BINARY_EXTENSIONS or lower_name.endswith(
+            ("-wal", "-shm", ".db-journal")
+        ):
             continue
         if file_path.stat().st_size > MAX_FILE_BYTES:
             continue

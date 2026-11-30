@@ -127,3 +127,50 @@ def test_corrective_plan_security_critic_gating(tmp_path: Path) -> None:
         plan = engine.generate_corrective_plan("syntax:app.py", "Fix auth", tmp_path)
         assert plan.approved is False
         assert "Security Critic" in (plan.rejection_reason or "")
+
+
+def test_corrective_plan_skips_configfile_and_maps_test_to_source_via_codegraph(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (tmp_path / "billing").mkdir()
+    (tmp_path / "billing" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "billing" / "pricing.py").write_text(
+        "def calculate_unit_average(total: float, count: int) -> float:\n"
+        "    return total / count if count else 0.0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_billing.py").write_text(
+        "import pytest\nfrom billing.pricing import calculate_unit_average\n\n"
+        "def test_neg():\n    with pytest.raises(ValueError):\n        calculate_unit_average(10.0, -1)\n",
+        encoding="utf-8",
+    )
+
+    pytest_trace = (
+        "configfile: pyproject.toml\n"
+        "tests/test_billing.py:5: Failed: DID NOT RAISE <class 'ValueError'>\n"
+        "1 failed in 0.14s"
+    )
+    fixed_pricing = CodeRepairResult(
+        success=True,
+        repaired_code=(
+            "def calculate_unit_average(total: float, count: int) -> float:\n"
+            "    if count < 0:\n        raise ValueError('negative')\n"
+            "    return total / count if count else 0.0\n"
+        ),
+        explanation="Raised ValueError for negative count",
+        syntax_valid=True,
+        model_usage=ModelUsage(prompt_tokens=10, completion_tokens=10, total_tokens=20),
+    )
+
+    engine = SelfCorrectionEngine()
+    with patch("app.self_correction.repair_code", return_value=fixed_pricing):
+        plan = engine.generate_corrective_plan(
+            failing_check="command:python.tests",
+            error_detail=pytest_trace,
+            workspace_root=tmp_path,
+            test_output=pytest_trace,
+        )
+    assert plan.target_file == "billing/pricing.py"
+    assert plan.approved is True

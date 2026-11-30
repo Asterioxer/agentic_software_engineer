@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 import urllib.request
 from collections.abc import AsyncGenerator
@@ -91,12 +92,18 @@ class OpenAICompatibleClient(ModelClient):
         model_name: str = "gpt-4o-mini",
         cost_per_m_in: float = 0.15,
         cost_per_m_out: float = 0.60,
+        timeout_seconds: float | None = None,
     ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self._model_name = model_name
         self.cost_per_m_in = cost_per_m_in
         self.cost_per_m_out = cost_per_m_out
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(os.getenv("LLM_TIMEOUT_SECONDS", "90"))
+        )
 
     @property
     def provider_name(self) -> str:
@@ -138,7 +145,7 @@ class OpenAICompatibleClient(ModelClient):
             method="POST",
         )
 
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -191,9 +198,15 @@ class AnthropicClient(ModelClient):
         self,
         api_key: str = "sk-ant-placeholder",
         model_name: str = "claude-3-5-sonnet-20241022",
+        timeout_seconds: float | None = None,
     ) -> None:
         self.api_key = api_key
         self._model_name = model_name
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(os.getenv("LLM_TIMEOUT_SECONDS", "90"))
+        )
 
     @property
     def provider_name(self) -> str:
@@ -232,7 +245,7 @@ class AnthropicClient(ModelClient):
             method="POST",
         )
 
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
         duration_ms = (time.perf_counter() - start_time) * 1000.0

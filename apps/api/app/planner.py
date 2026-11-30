@@ -101,10 +101,32 @@ def build_deterministic_plan(
     return steps
 
 
-def plan_with_repository(task: TaskSpec) -> tuple[list[PlanStep], dict[str, Any] | None]:
-    if not task.repository:
+def plan_with_repository(
+    task: TaskSpec,
+    repository_override: str | None = None,
+    guidance: list[str] | None = None,
+) -> tuple[list[PlanStep], dict[str, Any] | None]:
+    effective_repo = repository_override or task.repository
+    if not effective_repo:
         return build_deterministic_plan(task), None
     from .repository_service import summarize_repository
+    from .solver import build_solve_plan
 
-    summary = summarize_repository(task.repository)
-    return build_deterministic_plan(task, summary), summary
+    summary = summarize_repository(effective_repo)
+    effective_task = (
+        task.model_copy(update={"repository": effective_repo})
+        if repository_override and repository_override != task.repository
+        else task
+    )
+
+    should_solve = effective_task.mode == "solve" or (
+        effective_task.mode == "auto"
+        and bool(
+            effective_task.target_files or effective_task.run_tests or effective_task.model_provider
+        )
+    )
+    if should_solve:
+        solve_result = build_solve_plan(effective_task, summary, guidance=guidance)
+        return solve_result.plan, summary
+
+    return build_deterministic_plan(effective_task, summary), summary

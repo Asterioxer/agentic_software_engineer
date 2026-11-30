@@ -40,6 +40,10 @@ class CommandPolicy:
         "git.status": ("git", "status", "--short"),
         "git.diff": ("git", "diff"),
         "python.ruff": ("python", "-m", "ruff", "check"),
+        "python.mypy": ("python", "-m", "mypy", "."),
+        "node.tests": ("node", "--test"),
+        "npm.test": ("npm", "test"),
+        "npm.build": ("npm", "run", "build"),
     }
     MAX_TIMEOUT = 60.0
     MAX_OUTPUT_BYTES = 32_000

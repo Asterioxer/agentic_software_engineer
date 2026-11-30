@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Sequence
@@ -72,9 +73,15 @@ class LocalSubprocessSandbox(ExecutionSandbox):
                 ):
                     safe_env[k] = v
 
+        resolved_argv = list(argv)
+        if os.name == "nt" and resolved_argv and resolved_argv[0] in ("npm", "npx", "node"):
+            resolved_exe = shutil.which(resolved_argv[0])
+            if resolved_exe:
+                resolved_argv[0] = resolved_exe
+
         start_time = time.perf_counter()
         proc = subprocess.Popen(
-            list(argv),
+            resolved_argv,
             cwd=str(cwd),
             env=safe_env,
             shell=False,

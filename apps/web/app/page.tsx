@@ -77,8 +77,11 @@ interface RepositorySummary {
 
 interface ApprovalRequest {
   plan_fingerprint: string;
-  proposed_diff_hash: string;
+  proposed_diff_hash: string | null;
+  workspace_pre_state_hash?: string | null;
+  target_files?: string[];
   requested_at: string;
+  expires_at?: string | null;
   approved: boolean;
   invalidated: boolean;
   invalidation_reason?: string | null;
@@ -137,15 +140,18 @@ interface BlastRadiusResult {
 }
 
 interface DeliberationResponse {
-  task: { title: string; description: string };
+  task?: { title: string; description: string };
+  task_title?: string;
   consensus_reached: boolean;
-  rounds_taken: number;
+  rounds_taken?: number;
+  iterations_used?: number;
   target_files: string[];
-  steps: Array<{ id: string; description: string; expected_files: string[] }>;
+  steps: Array<{ id: string; description: string; expected_files?: string[] }>;
   critic_approved: boolean;
-  critic_risk_score: number;
-  critic_findings: Array<{ rule_id: string; severity: string; description: string }>;
-  critic_summary: string;
+  critic_risk_score?: number;
+  risk_score?: number;
+  critic_findings?: Array<{ rule_id: string; severity: string; description: string }>;
+  critic_summary?: string;
 }
 
 interface DistillationMessage {
@@ -176,6 +182,11 @@ export default function Home() {
     "Add an auditable execution logger with path verification and evidence collection."
   );
   const [repository, setRepository] = useState("");
+  const [taskMode, setTaskMode] = useState<"auto" | "plan" | "solve">("solve");
+  const [modelProvider, setModelProvider] = useState("");
+  const [modelName, setModelName] = useState("");
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [asyncStream, setAsyncStream] = useState(true);
   const [dryRun, setDryRun] = useState(true);
   const [autoApprove, setAutoApprove] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -211,8 +222,9 @@ export default function Home() {
   // Real-time WebSocket & SSE Telemetry listener
   useEffect(() => {
     if (!result?.run_id) return;
-    const terminalStatuses = ["completed", "failed", "awaiting_approval", "reconciliation_required"];
-    if (terminalStatuses.includes(result.status || "")) {
+    const finishedStatuses = ["completed", "failed", "reconciliation_required"];
+    const terminalOrPauseStatuses = [...finishedStatuses, "awaiting_approval"];
+    if (finishedStatuses.includes(result.status || "")) {
       setIsStreaming(false);
       return;
     }
@@ -220,6 +232,18 @@ export default function Home() {
     setIsStreaming(true);
     let ws: WebSocket | null = null;
     let eventSource: EventSource | null = null;
+
+    function refreshRunDetail(runId: string) {
+      loadRuns();
+      fetch(`${API}/api/v1/runs/${runId}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setResult(d);
+        })
+        .catch(() => {
+          // ignore transient fetch failure
+        });
+    }
 
     function handleEvent(parsed: { event_type?: string; payload?: unknown }) {
       const now = new Date().toLocaleTimeString();
@@ -234,12 +258,15 @@ export default function Home() {
         },
       ]);
 
-      if (parsed.event_type?.startsWith("status:")) {
+      if (parsed.event_type?.startsWith("status:") && result?.run_id) {
         const payloadObj = parsed.payload as { status?: string } | undefined;
         const newStatus = payloadObj?.status;
         if (newStatus) {
           setResult((prev) => (prev ? { ...prev, status: newStatus } : null));
-          if (terminalStatuses.includes(newStatus)) {
+          if (terminalOrPauseStatuses.includes(newStatus)) {
+            refreshRunDetail(result.run_id);
+          }
+          if (finishedStatuses.includes(newStatus)) {
             setIsStreaming(false);
           }
         }
@@ -330,8 +357,10 @@ export default function Home() {
   async function submitRun(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
+    setLiveLogs([]);
     try {
-      const response = await fetch(`${API}/api/v1/runs`, {
+      const endpoint = asyncStream ? "/api/v1/runs/async" : "/api/v1/runs";
+      const response = await fetch(`${API}${endpoint}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
@@ -341,6 +370,11 @@ export default function Home() {
             repository: repository.trim() || null,
             dry_run: dryRun,
             auto_approve: autoApprove,
+            mode: taskMode,
+            run_tests: taskMode === "solve",
+            model_provider: modelProvider.trim() || null,
+            model_name: modelName.trim() || null,
+            use_worktree: useWorktree,
           },
         }),
       });
@@ -537,12 +571,25 @@ export default function Home() {
     }
   }
 
+  async function loadLatestEvaluations() {
+    try {
+      const res = await fetch(`${API}/api/v1/evaluations/latest`);
+      if (res.ok) {
+        setEvalReport(await res.json());
+      }
+    } catch {
+      // ignore if offline or none yet
+    }
+  }
+
   async function runEvaluations() {
     setEvalBusy(true);
     try {
-      const res = await fetch(`${API}/api/v1/evaluation/run`, { method: "POST" });
+      const res = await fetch(`${API}/api/v1/evaluations/run`, { method: "POST" });
       if (res.ok) {
         setEvalReport(await res.json());
+      } else {
+        alert(`Evaluation endpoint error: ${res.status}`);
       }
     } catch (err) {
       alert(`Evaluation failed: ${err}`);
@@ -599,9 +646,12 @@ export default function Home() {
         </button>
         <button
           className={`tab ${activeTab === "evaluation" ? "active" : ""}`}
-          onClick={() => setActiveTab("evaluation")}
+          onClick={() => {
+            setActiveTab("evaluation");
+            if (!evalReport) loadLatestEvaluations();
+          }}
         >
-          Evaluation Suite (15 Scenarios)
+          Evaluation Suite ({evalReport?.total_scenarios ?? 25} Scenarios)
         </button>
       </nav>
 
@@ -635,6 +685,72 @@ export default function Home() {
               onChange={(e) => setRepository(e.target.value)}
               placeholder="C:/path/to/repo or /workspace/repo"
             />
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 10 }}>
+              <div>
+                <label htmlFor="task-mode">Execution Mode</label>
+                <select
+                  id="task-mode"
+                  value={taskMode}
+                  onChange={(e) => setTaskMode(e.target.value as "auto" | "plan" | "solve")}
+                  style={{ width: "100%", padding: "8px 10px", background: "#090e16", border: "1px solid #1f2b3b", borderRadius: 6, color: "#e2e8f0" }}
+                >
+                  <option value="solve">Autonomous Solve (Real Code & Tests)</option>
+                  <option value="auto">Auto</option>
+                  <option value="plan">Plan Only</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="model-provider">Model Provider (Offline/Cloud)</label>
+                <select
+                  id="model-provider"
+                  value={modelProvider}
+                  onChange={(e) => setModelProvider(e.target.value)}
+                  style={{ width: "100%", padding: "8px 10px", background: "#090e16", border: "1px solid #1f2b3b", borderRadius: 6, color: "#e2e8f0" }}
+                >
+                  <option value="">Env / Auto Fallback</option>
+                  <option value="ollama">Local Ollama (Offline)</option>
+                  <option value="openai">OpenAI Compatible</option>
+                  <option value="anthropic">Anthropic</option>
+                </select>
+              </div>
+            </div>
+
+            {modelProvider && (
+              <>
+                <label htmlFor="model-name">Model Name (Optional)</label>
+                <input
+                  id="model-name"
+                  value={modelName}
+                  onChange={(e) => setModelName(e.target.value)}
+                  placeholder="e.g. dolphinlabs/llama3.2-3b-uncensored:latest or qwen3.5:4b"
+                />
+              </>
+            )}
+
+            <div className="checkbox-row">
+              <input
+                type="checkbox"
+                id="async-stream"
+                checked={asyncStream}
+                onChange={(e) => setAsyncStream(e.target.checked)}
+              />
+              <label htmlFor="async-stream">
+                <strong>Real-time async telemetry</strong> (stream live WebSocket/SSE events while executing)
+              </label>
+            </div>
+
+            <div className="checkbox-row">
+              <input
+                type="checkbox"
+                id="use-worktree"
+                checked={useWorktree}
+                onChange={(e) => setUseWorktree(e.target.checked)}
+              />
+              <label htmlFor="use-worktree">
+                <strong>Git Worktree isolation</strong> (mutate in ephemeral branch without touching main tree)
+              </label>
+            </div>
 
             <div className="checkbox-row">
               <input
@@ -749,7 +865,12 @@ export default function Home() {
                       {result.approval_request && (
                         <div style={{ fontSize: 11, fontFamily: "monospace", color: "#64748b", marginTop: 6, display: "flex", gap: 12, flexWrap: "wrap" }}>
                           <span>Fingerprint: <code style={{ color: "#38bdf8" }}>{result.approval_request.plan_fingerprint.slice(0, 16)}...</code></span>
-                          <span>Diff Hash: <code style={{ color: "#a78bfa" }}>{result.approval_request.proposed_diff_hash.slice(0, 16)}...</code></span>
+                          {result.approval_request.proposed_diff_hash && (
+                            <span>Diff Hash: <code style={{ color: "#a78bfa" }}>{result.approval_request.proposed_diff_hash.slice(0, 16)}...</code></span>
+                          )}
+                          {result.approval_request.target_files && result.approval_request.target_files.length > 0 && (
+                            <span>Targets: <code style={{ color: "#34d399" }}>{result.approval_request.target_files.join(", ")}</code></span>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1110,12 +1231,12 @@ export default function Home() {
                 <div style={{ display: "flex", gap: 12, marginBottom: 16 }}>
                   <div style={{ background: "#090e16", border: "1px solid #1f2b3b", padding: 10, borderRadius: 6, flex: 1 }}>
                     <div style={{ fontSize: 11, color: "#64748b" }}>ROUNDS TAKEN</div>
-                    <div style={{ fontSize: 20, fontWeight: 800, color: "#60a5fa" }}>{delibResult.rounds_taken}</div>
+                    <div style={{ fontSize: 20, fontWeight: 800, color: "#60a5fa" }}>{delibResult.rounds_taken ?? delibResult.iterations_used ?? 0}</div>
                   </div>
                   <div style={{ background: "#090e16", border: "1px solid #1f2b3b", padding: 10, borderRadius: 6, flex: 1 }}>
                     <div style={{ fontSize: 11, color: "#64748b" }}>CRITIC RISK SCORE</div>
-                    <div style={{ fontSize: 20, fontWeight: 800, color: delibResult.critic_risk_score > 0 ? "#f87171" : "#34d399" }}>
-                      {delibResult.critic_risk_score.toFixed(1)}
+                    <div style={{ fontSize: 20, fontWeight: 800, color: (delibResult.critic_risk_score ?? delibResult.risk_score ?? 0) > 0 ? "#f87171" : "#34d399" }}>
+                      {(delibResult.critic_risk_score ?? delibResult.risk_score ?? 0).toFixed(1)}
                     </div>
                   </div>
                   <div style={{ background: "#090e16", border: "1px solid #1f2b3b", padding: 10, borderRadius: 6, flex: 1 }}>
@@ -1133,22 +1254,22 @@ export default function Home() {
                   {delibResult.steps.map((step) => (
                     <div key={step.id} style={{ background: "#0c121d", border: "1px solid #1c2636", padding: "8px 12px", borderRadius: 6 }}>
                       <div style={{ fontWeight: 700, color: "#e2e8f0", fontSize: 12 }}>[{step.id}] {step.description}</div>
-                      {step.expected_files.length > 0 && (
+                      {(step.expected_files ?? []).length > 0 && (
                         <div style={{ color: "#64748b", fontSize: 11, marginTop: 4 }}>
-                          Target files: {step.expected_files.join(", ")}
+                          Target files: {(step.expected_files ?? []).join(", ")}
                         </div>
                       )}
                     </div>
                   ))}
                 </div>
 
-                {delibResult.critic_findings.length > 0 && (
+                {(delibResult.critic_findings ?? []).length > 0 && (
                   <div style={{ marginTop: 16 }}>
                     <h4 style={{ fontSize: 12, textTransform: "uppercase", color: "#f87171", margin: "16px 0 8px" }}>
-                      Security Critic Findings ({delibResult.critic_findings.length})
+                      Security Critic Findings ({(delibResult.critic_findings ?? []).length})
                     </h4>
                     <div style={{ display: "grid", gap: 6 }}>
-                      {delibResult.critic_findings.map((f, i) => (
+                      {(delibResult.critic_findings ?? []).map((f, i) => (
                         <div key={i} style={{ background: "rgba(239,68,68,0.1)", border: "1px solid #dc2626", padding: "8px 12px", borderRadius: 6 }}>
                           <span style={{ fontWeight: 700, color: "#f87171", fontSize: 11 }}>[{f.severity.toUpperCase()}] {f.rule_id}: </span>
                           <span style={{ color: "#e2e8f0", fontSize: 12 }}>{f.description}</span>
@@ -1301,19 +1422,19 @@ export default function Home() {
       {activeTab === "evaluation" && (
         <section className="panel">
           <div className="panel-title">
-            <span>Independent Evaluation Suite (15 Scenarios)</span>
+            <span>Independent Evaluation Suite ({evalReport?.total_scenarios ?? 25} Scenarios)</span>
             <button onClick={runEvaluations} disabled={evalBusy}>
-              {evalBusy ? "Evaluating 15 Scenarios..." : "Run Evaluation Harness"}
+              {evalBusy ? "Evaluating All Scenarios..." : "Run Evaluation Harness"}
             </button>
           </div>
           <p className="hint">
             The agent does NOT grade itself. A separate independent evaluator assesses task completion, policy adherence,
-            truthfulness (refusal to claim false success), crash recovery, idempotency, timeouts, and prompt injection defense.
+            truthfulness (refusal to claim false success), crash recovery, idempotency, timeouts, TOCTOU defense, and prompt injection defense.
           </p>
 
           {!evalReport ? (
             <div className="empty">
-              Click &quot;Run Evaluation Harness&quot; to execute the 15 benchmark scenarios against fresh isolated workspaces.
+              Click &quot;Run Evaluation Harness&quot; to execute all 25 benchmark scenarios against fresh isolated workspaces.
             </div>
           ) : (
             <div style={{ marginTop: 20 }}>

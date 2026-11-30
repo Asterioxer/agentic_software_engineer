@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -63,6 +63,12 @@ class TaskSpec(BaseModel):
     auto_approve: bool = Field(default=False)
     max_retries: int = Field(default=2, ge=0, le=10)
     expected_files: list[str] = Field(default_factory=list, max_length=50)
+    mode: Literal["auto", "plan", "solve"] = Field(default="auto")
+    target_files: list[str] = Field(default_factory=list, max_length=50)
+    model_provider: str | None = Field(default=None, max_length=64)
+    model_name: str | None = Field(default=None, max_length=128)
+    use_worktree: bool = Field(default=False)
+    run_tests: bool = Field(default=False)
 
 
 class PlanStep(BaseModel):
@@ -173,5 +179,8 @@ class RunCheckpoint(BaseModel):
     failure_diagnosis: FailureDiagnosis | None = None
     approval_request: ApprovalRequest | None = None
     cancellation_requested: bool = False
+    operator_guidance: list[str] = Field(default_factory=list)
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
     created_at: str | None = None
     updated_at: str | None = None

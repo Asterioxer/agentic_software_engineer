@@ -51,6 +51,10 @@ class CommandRunArgs(BaseModel):
         "git.status",
         "git.diff",
         "python.ruff",
+        "python.mypy",
+        "node.tests",
+        "npm.test",
+        "npm.build",
     ] = "git.diff.check"
     extra_args: list[str] = Field(default_factory=list, max_length=20)
     timeout_seconds: float = Field(default=30.0, ge=1.0, le=60.0)

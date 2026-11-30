@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import asdict
 from pathlib import Path
@@ -20,7 +21,7 @@ from .codegraph import CodeGraph
 from .critic import review_diff, review_workspace
 from .deliberation import DeliberationCouncil
 from .distillation import DatasetExporter
-from .domain import RunStatus, TaskSpec
+from .domain import RunCheckpoint, RunStatus, TaskSpec
 from .evaluation import IndependentEvaluator
 from .integrations import (
     format_github_pr_comment,
@@ -68,6 +69,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 _registry = build_default_registry()
 _policy = ToolPolicy()
 _store = get_default_store()
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 class RunRequest(BaseModel):
@@ -109,6 +111,41 @@ def health() -> dict[str, str]:
 @app.post("/api/v1/runs")
 def create_run(request: RunRequest) -> dict[str, object]:
     return AgentRun(request.task, _registry, _policy, store=_store).execute()
+
+
+@app.post("/api/v1/runs/async")
+async def create_run_async(request: RunRequest) -> JSONResponse:
+    run_id = uuid.uuid4().hex[:12]
+    initial_cp = RunCheckpoint(
+        run_id=run_id,
+        task=request.task,
+        status=RunStatus.INTAKE,
+        max_retries=request.task.max_retries,
+    )
+    _store.save_checkpoint(initial_cp)
+
+    def _run_background() -> None:
+        AgentRun(
+            request.task,
+            _registry,
+            _policy,
+            run_id=run_id,
+            store=_store,
+            existing_checkpoint=initial_cp,
+        ).execute()
+
+    bg_task = asyncio.create_task(asyncio.to_thread(_run_background))
+    _BACKGROUND_TASKS.add(bg_task)
+    bg_task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return JSONResponse(
+        status_code=202, content={"run_id": run_id, "status": RunStatus.INTAKE.value}
+    )
+
+
+@app.post("/api/v1/solve")
+def solve_task(request: RunRequest) -> dict[str, object]:
+    solve_spec = request.task.model_copy(update={"mode": "solve", "run_tests": True})
+    return AgentRun(solve_spec, _registry, _policy, store=_store).execute()
 
 
 @app.get("/api/v1/runs")
@@ -215,20 +252,32 @@ async def websocket_run_endpoint(websocket: WebSocket, run_id: str) -> None:
             if action == "ping":
                 await websocket.send_json({"event_type": "pong", "timestamp": time.time()})
             elif action == "approve":
-                res = resume_run(
-                    run_id=run_id,
-                    approved=True,
-                    registry=_registry,
-                    policy=_policy,
-                    store=_store,
-                )
-                await websocket.send_json(
-                    {
-                        "event_type": "action_result",
-                        "action": "approve",
-                        "status": res.get("status"),
-                    }
-                )
+                try:
+                    res = await asyncio.to_thread(
+                        resume_run,
+                        run_id=run_id,
+                        approved=True,
+                        registry=_registry,
+                        policy=_policy,
+                        store=_store,
+                        expected_fingerprint=data.get("plan_fingerprint"),
+                    )
+                    await websocket.send_json(
+                        {
+                            "event_type": "action_result",
+                            "action": "approve",
+                            "status": res.get("status"),
+                        }
+                    )
+                except ValueError as exc:
+                    await websocket.send_json(
+                        {
+                            "event_type": "action_result",
+                            "action": "approve",
+                            "status": "rejected",
+                            "error": str(exc),
+                        }
+                    )
             elif action == "cancel":
                 checkpoint = _store.cancel_run(run_id, reason="Cancelled via WebSocket")
                 bus.publish(
@@ -243,6 +292,10 @@ async def websocket_run_endpoint(websocket: WebSocket, run_id: str) -> None:
             elif action == "steer":
                 guidance = str(data.get("guidance", "")).strip()
                 if guidance:
+                    current_cp = _store.get_checkpoint(run_id)
+                    if current_cp:
+                        current_cp.operator_guidance.append(guidance)
+                        _store.save_checkpoint(current_cp)
                     bus.publish(
                         run_id=run_id,
                         event_type="operator:guidance",
@@ -351,15 +404,37 @@ def get_latest_evaluation() -> dict[str, Any]:
 def deliberate(request: RunRequest) -> dict[str, Any]:
     council = DeliberationCouncil()
     res = council.deliberate(request.task, repo_root=request.task.repository)
+    target_files = list(res.architect_proposal.target_files)
+    steps_out: list[dict[str, Any]] = []
+    for raw_step in res.architect_proposal.proposed_steps:
+        step_dict = dict(raw_step)
+        if "expected_files" not in step_dict:
+            step_target = step_dict.get("target")
+            step_dict["expected_files"] = [str(step_target)] if step_target else []
+        steps_out.append(step_dict)
+
+    findings_out = [
+        {
+            "rule_id": f.rule_id,
+            "severity": f.severity,
+            "description": f.description,
+        }
+        for f in res.critic_verdict.findings
+    ]
     return {
         "task_title": res.task_title,
         "consensus_reached": res.consensus_reached,
         "iterations_used": res.iterations_used,
+        "rounds_taken": res.iterations_used,
         "summary": res.summary,
-        "target_files": list(res.architect_proposal.target_files),
-        "steps": list(res.architect_proposal.proposed_steps),
+        "critic_summary": res.critic_verdict.critique_notes,
+        "architect_notes": res.architect_proposal.architecture_notes,
+        "target_files": target_files,
+        "steps": steps_out,
         "risk_score": res.critic_verdict.risk_score,
+        "critic_risk_score": res.critic_verdict.risk_score,
         "critic_approved": res.critic_verdict.approved,
+        "critic_findings": findings_out,
     }
 
 

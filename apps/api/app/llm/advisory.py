@@ -15,11 +15,17 @@ class Advisory:
 
 
 class OllamaProvider:
-    def __init__(self, base_url: str, model: str) -> None:
+    def __init__(self, base_url: str, model: str, timeout_seconds: float | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.timeout_seconds = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+        )
 
     def plan(self, request: PlanRequest) -> str:
+        num_ctx = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
         payload = json.dumps(
             {
                 "model": self.model,
@@ -29,6 +35,7 @@ class OllamaProvider:
                     f"Task: {request.task}\nRepository: {request.repository_context}"
                 ),
                 "stream": False,
+                "options": {"num_ctx": num_ctx, "num_predict": 512},
             }
         ).encode()
         req = urllib.request.Request(
@@ -37,7 +44,7 @@ class OllamaProvider:
             headers={"content-type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as response:
             data = json.loads(response.read().decode())
         return str(data.get("response", ""))
 

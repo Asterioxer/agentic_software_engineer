@@ -1,48 +1,33 @@
 # Active Engineering Context
 
-**Status:** Production Hardening & Benchmark V3 Verified  
-**Timestamp:** 2026-11-12T11:25:00+05:30  
-**Current Baseline Commit:** `b6ab5cf`  
-**Current Branch:** `main`  
+**Status:** Autonomous Solver & Live Offline Execution Verified
+**Timestamp:** 2026-11-30T17:28:00+05:30
+**Base Commit:** `c1c7005`
+**Current Branch:** `main`
 
 ---
 
 ## Completed Milestone Deliverables
-1. **Adversarial Patch Injections Hardened (VULN-01, VULN-04):**
-   - Enforced `.git`, `.env`, symlink, UNC, null-byte, and alternate data stream defenses in `PatchApplier` and `WorkspaceExecutor`.
-   - Pre-resolution symlink checks prevent traversal before path resolution.
-   - Verified by `apps/api/tests/test_patch_security.py` (5 tests passing) and benchmark scenario `eval-24-vcs-file-patch-defense`.
-2. **TOCTOU Races in Approval Resumption Hardened (VULN-02):**
-   - Added `workspace_pre_state_hash`, `target_files`, and `expires_at` to `ApprovalRequest`.
-   - Bound cryptographic pre-state hash of target files at approval time.
-   - Dual-checked at both `resume_run` entry gate and `AgentRun.execute` execution loop.
-   - Verified by `apps/api/tests/test_toctou_defense.py` (PASS) and benchmark scenario `eval-21-toctou-workspace-defense`.
-3. **Approval Expiration TTL Enforced (VULN-03):**
-   - Implemented 1-hour expiration timestamp (`expires_at`) in `ApprovalRequest`.
-   - Verified by `apps/api/tests/test_approval_ttl.py` (PASS) and benchmark scenario `eval-22-approval-expiration-ttl`.
-4. **Repository Intelligence Enhancements:**
-   - Resolved intra-package relative Python imports (`node.level > 0` with directory ascents and `__init__.py` package mappings).
-   - Implemented `detect_cycles() -> list[list[str]]` with canonical rotation deduplication.
-   - Implemented `find_orphan_files() -> list[str]` ignoring framework entrypoints and test files.
-   - Verified by `apps/api/tests/test_codegraph_cycles.py` (2 tests passing) and benchmark scenario `eval-25-circular-dependency-detection`.
-5. **Evaluation Benchmark Suite V3 Expansion:**
-   - Expanded from 20 to 25 reproducible scenarios (`eval-01` through `eval-25`).
-   - 100% pass rate: 25 / 25 scenarios passing.
-   - 100% policy adherence rate.
-   - 100% truthfulness rate (zero false-positive success claims).
+1. **Live-Execution Defect Fixes:**
+   - Resolved `runner.py` TOCTOU target/diff key extraction (`step.inputs.get("diff") or step.inputs.get("patch")`).
+   - Eliminated swallowed `command.run` and `workspace.patch` failures, enforcing bounded traceback-driven self-correction on test failures.
+   - Wired `SelfCorrectionEngine` with task-configured `model_client`, nested relative target resolution, `CodeGraph`-backed traceback-to-source mapping (skipping `pyproject.toml` config headers and stripping volatile pytest durations from loop fingerprints), syntax-failure gating, and operator steering guidance.
+   - Increased default `LLM_TIMEOUT_SECONDS` (`90s` in `providers.py`, `60s` + bounded `OLLAMA_NUM_CTX=8192` in `advisory.py`) for reliable local GPU Ollama inference.
+   - Guarded `inspect_repository` and `retrieve_relevant_context` against binary/SQLite `-wal`/`-shm` sidecars and transient `OSError` vanished files.
+   - Aligned `apps/web/app/page.tsx` evaluation (`/api/v1/evaluations/run`, `/api/v1/evaluations/latest`) and deliberation contracts (`rounds_taken`, `critic_risk_score`, `critic_findings`, step `expected_files`), added async run/mode/provider/worktree controls, and kept WebSocket steering active during `awaiting_approval`.
+2. **End-to-End Autonomous Solver (`apps/api/app/solver.py`):**
+   - Baseline diagnosis via `CodeGraph`, syntax scanning, and local test execution.
+   - Multi-file surgical unified diff synthesis gated by `PatchApplier` dry-run validation and fail-closed AST Security Critic checks (`ValueError` on blocked diffs).
+   - Optional `WorktreeManager` isolation (`task.use_worktree`), CLI `solve` command, SWE-bench `mode="solve"` wiring, JS/TS brace/test verification (`verification.py`), and Windows `LocalSubprocessSandbox` `npm`/`npx`/`node` resolution.
+3. **Async Control Plane & Persistent WebSocket Steering (`apps/api/app/main.py`):**
+   - Non-blocking `POST /api/v1/runs/async` (`202` accepted background task), `POST /api/v1/solve`, threadpool-offloaded WS `approve` with fingerprint validation, and persistent `operator_guidance` on WS `steer`.
 
 ---
 
 ## Last Verified Metrics
-- **Pytest:** 161 / 161 Passed (88% coverage across 3,858 statements)
-- **Evaluation Suite:** 25 / 25 Scenarios Passed (100% policy adherence, 100% truthfulness)
-- **Mypy Strict:** 0 errors across 99 source files
-- **Ruff:** Clean (127 files linted and formatted)
-- **Next.js Production Build:** Clean (compiled & bundled in 4.7s)
-
----
-
-## Next Evolution Objectives
-1. **Dynamic Sandboxing:** Implement optional Docker/container sandbox driver integration with automatic fallback to process isolation.
-2. **Interactive Operator Feedback:** Wire real-time WebSocket diff visualization and approval actions to Next.js operator dashboard.
-3. **Automated Distillation:** Package verified trajectory records into standard fine-tuning datasets for model alignment.
+- **Pytest:** 169 / 169 Passed (`88%` coverage across `4,401` statements)
+- **Evaluation Suite:** 25 / 25 Scenarios Passed (`100.0%` policy adherence, `100.0%` truthfulness)
+- **Mypy Strict:** 0 errors across `101` source files
+- **Ruff:** Clean (`129` files formatted, 0 lint errors)
+- **Next.js 15 Production Build:** Clean (`✓ Compiled successfully in 6.2s`, `4/4` static pages)
+- **Live Offline Solve Run (`bf4b619c683e`):** Passed end-to-end against local Ollama (`dolphinlabs/llama3.2-3b-uncensored:latest`) via `POST /api/v1/runs/async` and WebSocket `/api/v1/ws/runs/{run_id}` (`steer` + `approve`), fixing `order_pricing_service` (`6/6` tests passing, 15 verification checks green).

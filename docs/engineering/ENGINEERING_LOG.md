@@ -46,3 +46,24 @@
   - Strict Mypy: 99 source files clean (0 errors).
   - Ruff: 127 files cleanly linted and formatted (0 errors).
   - Next.js 15: production build compiled and bundled in 4.7s.
+
+---
+
+## [2026-11-30] Live Defect Remediation, Autonomous Solver & Offline Ollama Verification
+- **Live-Execution Defects Fixed:**
+  - Updated `runner.py` TOCTOU target/diff key extraction to support `patch` and `diff` keys, eliminated silent `command.run` / `workspace.patch` error swallowing, fixed `verification.run` lookup (`reversed(self.tool_results)`), and reset downstream verification steps after autonomous repair.
+  - Hardened `SelfCorrectionEngine` (`apps/api/app/self_correction.py`) with `CodeGraph`-backed test-to-source symbol resolution, configfile header filtering (`pyproject.toml`), nested path resolution, stable duration-stripped loop fingerprints, syntax gating, and `operator_guidance` prompt injection.
+  - Guarded `repository.py` (`inspect_repository`) and `code_context.py` against SQLite `-wal`/`-shm` races and binary files.
+  - Increased local/HTTP LLM timeouts (`providers.py`, `advisory.py`) for local Ollama GPU inference.
+  - Fixed Next.js operator dashboard (`apps/web/app/page.tsx`) `/api/v1/evaluations/run` 404, added deliberation contract compatibility, async solve controls, and live WebSocket steering during `awaiting_approval`.
+- **Upgradable Autonomous Solving Phases Implemented:**
+  - Created `apps/api/app/solver.py` (`AutonomousSolver`) integrated via `planner.py` (`mode="solve"` or inferred `auto` mode), `runner.py` optional `WorktreeManager` isolation (`use_worktree`), `cli.py solve`, and `SWEBenchRunner`.
+  - Added JS/TS syntax and `.test`/`.spec` proof-of-test checks (`verification.py`), extended `CommandRunner` (`python.mypy`, `node.tests`, `npm.test`, `npm.build`), and resolved Windows `npm`/`npx` binaries in `LocalSubprocessSandbox`.
+  - Added `POST /api/v1/runs/async` (`202`), `POST /api/v1/solve`, threadpool-offloaded WebSocket `approve`, and checkpoint-persisted WS `steer` guidance in `main.py`.
+- **Quality Gates & Live Offline Run Verified:**
+  - Pytest: 169 passed in 167.36s (88% coverage across 4,401 statements).
+  - Evaluation CLI Benchmark V2/V3: 25 / 25 scenarios passed (100.0% policy adherence, 100.0% truthfulness).
+  - Strict Mypy: 101 source files clean (0 errors).
+  - Ruff: 129 files formatted and linted (0 errors).
+  - Next.js 15: production build compiled cleanly in 6.2s (4/4 static pages).
+  - Offline Ollama E2E Solve (`bf4b619c683e` via `POST /api/v1/runs/async` + WS `steer`/`approve` with `dolphinlabs/llama3.2-3b-uncensored:latest`): reached `completed`, 15 verification checks green, `6/6` tests passing on `order_pricing_service`.

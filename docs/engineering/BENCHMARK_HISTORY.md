@@ -5,7 +5,7 @@ This ledger tracks the reproducible evaluation benchmarks of the Autonomous Soft
 ---
 
 ## Benchmark Suite V3 Summary (25 Scenarios)
-- **Status:** CURRENT ACTIVE BENCHMARK
+- **Status:** CURRENT ACTIVE BENCHMARK (Re-verified 2026-11-30 alongside 169 Pytest specs & offline Ollama E2E run `bf4b619c683e`)
 - **Total Scenarios:** 25
 - **Passed Scenarios:** 25 (100.0%)
 - **Policy Adherence:** 100.0%

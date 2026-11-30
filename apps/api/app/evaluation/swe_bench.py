@@ -71,6 +71,8 @@ class SWEBenchRunner:
         instance: SWEBenchInstance,
         workspace_dir: Path,
         auto_approve: bool = True,
+        model_provider: str | None = None,
+        model_name: str | None = None,
     ) -> SWEBenchResult:
         start_time = time.perf_counter()
         logger.info("Evaluating SWE-bench instance: %s", instance.instance_id)
@@ -97,6 +99,10 @@ class SWEBenchRunner:
             repository=str(workspace_dir),
             dry_run=False,
             auto_approve=auto_approve,
+            mode="solve",
+            run_tests=True,
+            model_provider=model_provider,
+            model_name=model_name,
         )
 
         db_path = workspace_dir / ".agent_eval.db"

@@ -30,22 +30,15 @@ def format_table(headers: list[str], rows: list[list[str]]) -> str:
     return f"{header_str}\n{sep_str}\n" + "\n".join(row_strs)
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def _execute_task_cli(task: TaskSpec, db: str | None) -> int:
     registry = build_default_registry()
     policy = ToolPolicy()
-    store = RunStore(args.db) if args.db else get_default_store()
-
-    task = TaskSpec(
-        title=args.title,
-        description=args.desc or args.title,
-        repository=args.repo,
-        dry_run=not args.no_dry_run,
-        auto_approve=args.auto_approve,
-    )
+    store = RunStore(db) if db else get_default_store()
 
     print(f"\n[Autonomous Coding Agent] Dispatching task: '{task.title}'")
     if task.repository:
         print(f"  Target Repository: {task.repository}")
+    print(f"  Task Mode: {task.mode.upper()}")
     print(f"  Mode: {'DRY-RUN (Safe preview)' if task.dry_run else 'REAL MUTATION'}")
     print(
         f"  Approval Gating: {'Auto-approved' if task.auto_approve else 'Explicit approval required'}\n"
@@ -87,18 +80,46 @@ def cmd_run(args: argparse.Namespace) -> int:
     if status == RunStatus.COMPLETED.value:
         print("\n=> Result: Task COMPLETED successfully with all verification gates passed.")
         return 0
-    elif status == RunStatus.AWAITING_APPROVAL.value:
+    if status == RunStatus.AWAITING_APPROVAL.value:
         print(
             f"\n=> Result: AWAITING OPERATOR APPROVAL. Resume with: python -m app.cli resume {run.run_id} --approve"
         )
         return 2
-    else:
-        diag = result.get("failure_diagnosis")
-        if isinstance(diag, dict):
-            print(f"\nFailure Diagnosed: [{diag.get('category')}] {diag.get('message')}")
-            print(f"Suggested Recovery: {diag.get('suggested_recovery')}")
-        print("\n=> Result: Task FAILED.")
-        return 1
+    diag = result.get("failure_diagnosis")
+    if isinstance(diag, dict):
+        print(f"\nFailure Diagnosed: [{diag.get('category')}] {diag.get('message')}")
+        print(f"Suggested Recovery: {diag.get('suggested_recovery')}")
+    print("\n=> Result: Task FAILED.")
+    return 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    task = TaskSpec(
+        title=args.title,
+        description=args.desc or args.title,
+        repository=args.repo,
+        dry_run=not args.no_dry_run,
+        auto_approve=args.auto_approve,
+        mode=getattr(args, "mode", "auto"),
+    )
+    return _execute_task_cli(task, args.db)
+
+
+def cmd_solve(args: argparse.Namespace) -> int:
+    task = TaskSpec(
+        title=args.title,
+        description=args.desc or args.title,
+        repository=args.repo,
+        dry_run=not args.no_dry_run,
+        auto_approve=args.auto_approve,
+        mode="solve",
+        run_tests=True,
+        target_files=list(args.target or []),
+        model_provider=args.provider,
+        model_name=args.model,
+        use_worktree=args.worktree,
+    )
+    return _execute_task_cli(task, args.db)
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -283,6 +304,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--desc", help="Detailed description and constraints", default=None)
     p_run.add_argument("--repo", help="Path to repository", default=None)
     p_run.add_argument(
+        "--mode",
+        choices=["auto", "plan", "solve"],
+        default="auto",
+        help="Execution mode (default: auto)",
+    )
+    p_run.add_argument(
         "--no-dry-run",
         help="Apply actual workspace mutations (requires approval or auto-approve)",
         action="store_true",
@@ -290,6 +317,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--auto-approve", help="Auto-approve mutations", action="store_true")
     p_run.add_argument("--db", help="Path to SQLite database", default=None)
     p_run.set_defaults(func=cmd_run)
+
+    # solve
+    p_solve = subparsers.add_parser(
+        "solve", help="Diagnose failing tests/bugs and synthesize verified code patches"
+    )
+    p_solve.add_argument("title", help="Problem statement or task title")
+    p_solve.add_argument("--repo", required=True, help="Path to target repository")
+    p_solve.add_argument("--desc", help="Detailed error context and constraints", default=None)
+    p_solve.add_argument(
+        "--target", action="append", help="Optional target relative file path", default=None
+    )
+    p_solve.add_argument(
+        "--provider", help="Model provider (ollama, openai, anthropic)", default=None
+    )
+    p_solve.add_argument("--model", help="Specific model name", default=None)
+    p_solve.add_argument(
+        "--worktree", help="Isolate execution in git worktree", action="store_true"
+    )
+    p_solve.add_argument(
+        "--no-dry-run",
+        help="Apply synthesized patches to workspace (requires approval or auto-approve)",
+        action="store_true",
+    )
+    p_solve.add_argument(
+        "--auto-approve", help="Auto-approve synthesized patches", action="store_true"
+    )
+    p_solve.add_argument("--db", help="Path to SQLite database", default=None)
+    p_solve.set_defaults(func=cmd_solve)
 
     # status
     p_status = subparsers.add_parser(
@@ -323,7 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # benchmark
     p_bench = subparsers.add_parser(
-        "benchmark", help="Run independent 15-scenario evaluation benchmark suite"
+        "benchmark", help="Run independent 25-scenario evaluation benchmark suite"
     )
     p_bench.add_argument("--out", help="Output directory for reports", default="evaluation_reports")
     p_bench.set_defaults(func=cmd_benchmark)
