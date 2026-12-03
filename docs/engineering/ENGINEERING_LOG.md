@@ -67,3 +67,30 @@
   - Ruff: 129 files formatted and linted (0 errors).
   - Next.js 15: production build compiled cleanly in 6.2s (4/4 static pages).
   - Offline Ollama E2E Solve (`bf4b619c683e` via `POST /api/v1/runs/async` + WS `steer`/`approve` with `dolphinlabs/llama3.2-3b-uncensored:latest`): reached `completed`, 15 verification checks green, `6/6` tests passing on `order_pricing_service`.
+
+---
+
+## [2026-12-03] Phase 3/4 Fleet Completion, Call-Graph Tracing & OpenBot Association
+- **OpenBot Ecosystem Integration:**
+  - Created `apps/api/app/integrations/openbot.py` (`OpenBotDirective`, `verify_openbot_signature`, `sign_openbot_payload`, `parse_openbot_event`, `notify_openbot_callback`, `build_openbot_manifest`, `OpenBotClient`).
+  - Added `GET /.well-known/agent.json`, `GET /api/v1/integrations/openbot/manifest`, `POST /api/v1/integrations/openbot/webhook`, and `POST /api/v1/integrations/openbot/register` in `main.py`, plus `cli openbot manifest`.
+  - Updated `AutonomousBotRunner` (`bot_runner.py`) to propagate solve mode, model config, and external session metadata into isolated worktree tasks.
+- **Distributed Task Queue & Worker Pool:**
+  - Added `JobStatus`, `QueuedJob`, and `jobs` SQLite table with `BEGIN IMMEDIATE` atomic lease claiming, lease heartbeats, expired-lease crash recovery, and dead-letter queueing (`store.py`, `queue.py`).
+  - Added `POST /api/v1/queue/enqueue`, `GET /api/v1/queue/jobs`, `GET /api/v1/queue/stats`, `POST /api/v1/queue/process-next`, and `cli queue {stats,enqueue,drain}`.
+  - Refactored async execution in `main.py` (`_launch_async_run`) to run on managed daemon threads independent of ASGI portal pauses.
+- **Cross-File Call Graph, Council, SWE-bench & Distillation Upgrades:**
+  - Added AST caller/callee extraction (`get_callers`, `get_callees`, `get_call_trace`) to `codegraph.py` + `POST /api/v1/repository/call-graph` + `cli graph --trace`.
+  - Upgraded `ArchitectAgent`, `CoderAgent`, and `VerifierAgent` (`deliberation/council.py`, `roles.py`) to ground plans in `CodeGraph` and run pre-consensus `PatchApplier` checks.
+  - Added `.json`/`.jsonl` dataset loading and `WorktreeManager` isolation to `SWEBenchRunner`, `POST /api/v1/evaluations/swe-bench/run`, and `cli swe-bench`.
+  - Enriched `DatasetExporter` (`distillation/exporter.py`) with unified diffs and `generate_ollama_modelfile` (`GET /api/v1/distillation/modelfile`).
+  - Deduplicated self-repair prompt context in `llm/repair.py` so small local models keep failing test assertions focused.
+- **Next.js Operator Console (`apps/web/app/page.tsx`):**
+  - Added Fleet & SWE-bench tab, OpenBot Integration tab, inline diff preview on `awaiting_approval`, Cross-File Call Graph trace UI, and Ollama Modelfile preview.
+- **Quality Gates & Live Offline Verification:**
+  - Pytest: 178 passed in 143.80s (86% coverage across 5,312 statements), including new `test_openbot_integration.py` and `test_queue_and_phases.py` (crash-injection DAG reconciliation, lease recovery, sandbox routing).
+  - Strict Mypy: 105 source files clean (0 errors).
+  - Ruff: 133 files formatted and linted (0 errors).
+  - Evaluation CLI Benchmark V2/V3: 25 / 25 scenarios passed (100.0% policy adherence, 100.0% truthfulness).
+  - Next.js 15.5.28: production build compiled cleanly in 2.9s (4/4 static pages).
+  - Offline OpenBot + Queue + Ollama E2E (`2f1b4f7a9fdb` with `dolphinlabs/llama3.2-3b-uncensored:latest`): queued via signed webhook, executed by worker, steered + approved via signed webhooks, verified HMAC callbacks (`run.awaiting_approval`, `run.completed`), fixed `order_pricing_service` (`6/6` pytest passed in 0.08s).

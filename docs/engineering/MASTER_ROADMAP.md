@@ -15,7 +15,7 @@
 - [x] Resolved relative Python package imports (`node.level`).
 - [x] Cycle detection in dependency graphs (`detect_cycles`).
 - [x] Orphan file discovery (`find_orphan_files`).
-- [ ] **Next:** Cross-file call-graph and caller/callee tracing.
+- [x] Cross-file call-graph and caller/callee tracing (`get_callers`, `get_callees`, `get_call_trace`).
 
 ### Pillar 2: Cryptographic Authorization & TOCTOU Integrity
 - [x] Deterministic plan serialization and SHA-256 fingerprinting.
@@ -41,8 +41,8 @@
 - [x] Anti-cycling loop prevention (`STRATEGY_LOOP`).
 - [x] AST Security Critic diff gating before repair application.
 - [x] `CodeGraph`-backed test-to-source traceback resolution & command-level repair loop.
-- [ ] **Next:** Stress and crash-injection test harness across DAG step transitions.
-- [ ] **Next:** Fine-grained timeout and process-tree cancellation verification.
+- [x] Stress and crash-injection test harness across DAG step transitions (`test_crash_injection_dag_reconciliation_and_sandbox_routing`).
+- [x] Fine-grained timeout and process-tree cancellation verification (`test_local_sandbox_timeout`, `test_cancellation.py`).
 
 ### Pillar 5: Comprehensive Benchmark & Evaluation Harness
 - [x] Scenarios 1–15: Baseline failure, crash recovery, replay, oversized output, prompt injection.
@@ -59,5 +59,11 @@
 - [x] Persistent WebSocket operator steering (`operator_guidance`) and optional `WorktreeManager` isolation.
 - [x] Offline local Ollama model inference with bounded context and configurable timeouts.
 - [x] Python + JS/TS multi-language syntax and test proof validation.
-- [ ] **Next:** Multi-iteration SWE-bench harness evaluation against container-isolated Docker benchmarks.
-- [ ] **Next:** Token streaming UI updates and interactive hunk-level diff approval in `apps/web`.
+- [x] Inline diff preview before approval in `apps/web` and repo-grounded `DeliberationCouncil` (`VerifierAgent`).
+
+### Pillar 7: Fleet Orchestration, OpenBot Ecosystem & Model Distillation
+- [x] Durable SQLite task queue with atomic lease claiming, heartbeats, crash recovery, and dead-lettering (`queue.py`).
+- [x] OpenBot integration (`openbot-acp-v1` manifest, HMAC + timestamp-verified webhook routines, outbound signed callbacks, `OpenBotClient`).
+- [x] SWE-bench `.json`/`.jsonl` dataset loader & isolated git worktree evaluation harness (`evaluation/swe_bench.py`).
+- [x] Diff-enriched ChatML distillation & Ollama `Modelfile` export (`distillation/exporter.py`).
+- [ ] **Next:** Multi-worker PostgreSQL/Temporal cluster backend for distributed cloud hosts.

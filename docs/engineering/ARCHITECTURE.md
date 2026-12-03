@@ -55,6 +55,10 @@ $$\text{TaskSpec} \longrightarrow \text{CodeGraph} \longrightarrow \text{Planner
 - Optional `WorktreeManager` creates isolated git worktrees when `use_worktree=True`, preserving the caller's main checkout on unapproved or experimental runs.
 
 ### I. Async Control Plane, WebSocket Steering & Dashboard (`apps/api/app/main.py`, `apps/web/app/page.tsx`)
-- Non-blocking `POST /api/v1/runs/async` (`202`), synchronous `POST /api/v1/solve`, and `POST /api/v1/deliberate`.
+- Non-blocking `POST /api/v1/runs/async` (`202`) backed by managed daemon threads, synchronous `POST /api/v1/solve`, and `POST /api/v1/deliberate`.
 - Threadpool-offloaded WebSocket actions (`approve` with TOCTOU fingerprint validation, `cancel`, and `steer` persisting `operator_guidance` to SQLite).
-- Next.js 15 Operator Console supporting Solve/Auto/Plan modes, provider/model selection, worktree toggle, live WebSocket steering, diff approval, council deliberation, and evaluation execution.
+- Next.js 15 Operator Console supporting Solve/Auto/Plan modes, provider/model selection, worktree toggle, inline diff approval preview, Cross-File Call Graph inspection, Fleet Queue & SWE-bench tabs, OpenBot integration, Ollama Modelfile export, and live WebSocket steering.
+
+### J. Durable Fleet Queue & OpenBot Integration (`apps/api/app/queue.py`, `integrations/openbot.py`)
+- SQLite `jobs` queue (`store.py`) with `BEGIN IMMEDIATE` atomic claims, priority ordering, heartbeat lease renewal, stale-lease crash recovery, and dead-letter tracking.
+- `openbot-acp-v1` manifest (`/.well-known/agent.json`), HMAC-SHA256 + timestamp-verified webhook gateway (`/api/v1/integrations/openbot/webhook`), signed outbound callbacks (`X-OpenBot-Event`, `X-OpenBot-Timestamp`, `X-OpenBot-Signature`), and `OpenBotClient` routine registration.

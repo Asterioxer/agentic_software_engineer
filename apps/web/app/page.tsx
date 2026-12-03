@@ -166,14 +166,68 @@ interface DistillationRecord {
     task_title: string;
     verification_checks_passed: number;
     operations_count: number;
+    has_patch_diff?: boolean;
   };
+}
+
+interface CallGraphTrace {
+  target: string;
+  seed_nodes: string[];
+  upstream_callers: string[];
+  downstream_callees: string[];
+  edges: Array<{ from: string; to: string }>;
+  call_edges: number;
+}
+
+interface QueuedJobItem {
+  job_id: string;
+  run_id: string;
+  status: string;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  source: string;
+  worker_id?: string | null;
+  last_error?: string | null;
+  result_status?: string | null;
+  task: { title: string; mode?: string };
+}
+
+interface OpenBotManifest {
+  agent_id: string;
+  name: string;
+  protocol: string;
+  capabilities: string[];
+  endpoints: Record<string, string>;
+  supported_events: string[];
+  openbot_routine_template?: Record<string, unknown>;
+}
+
+interface SWEBenchReportData {
+  total_instances: number;
+  resolved_instances: number;
+  resolve_rate: number;
+  results: Array<{
+    instance_id: string;
+    resolved: boolean;
+    agent_status: string;
+    details: string;
+    duration_seconds: number;
+  }>;
 }
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export default function Home() {
   const [activeTab, setActiveTab] = useState<
-    "execution" | "repository" | "deliberation" | "distillation" | "diff" | "evaluation"
+    | "execution"
+    | "repository"
+    | "deliberation"
+    | "distillation"
+    | "fleet"
+    | "openbot"
+    | "diff"
+    | "evaluation"
   >("execution");
 
   // Task input state
@@ -218,6 +272,31 @@ export default function Home() {
   // Distillation state
   const [distillRecords, setDistillRecords] = useState<DistillationRecord[]>([]);
   const [distillBusy, setDistillBusy] = useState(false);
+  const [modelfilePreview, setModelfilePreview] = useState<string | null>(null);
+
+  // Call Graph state
+  const [callGraphTarget, setCallGraphTarget] = useState("");
+  const [callGraphTrace, setCallGraphTrace] = useState<CallGraphTrace | null>(null);
+  const [callGraphBusy, setCallGraphBusy] = useState(false);
+
+  // Fleet Queue & SWE-bench state
+  const [queueJobs, setQueueJobs] = useState<QueuedJobItem[]>([]);
+  const [queueStats, setQueueStats] = useState<Record<string, number>>({});
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [sweDatasetPath, setSweDatasetPath] = useState("");
+  const [sweWorkspaceDir, setSweWorkspaceDir] = useState("");
+  const [sweReport, setSweReport] = useState<SWEBenchReportData | null>(null);
+  const [sweBusy, setSweBusy] = useState(false);
+
+  // OpenBot state
+  const [openbotManifest, setOpenbotManifest] = useState<OpenBotManifest | null>(null);
+  const [openbotEvent, setOpenbotEvent] = useState("routine.triggered");
+  const [openbotPrompt, setOpenbotPrompt] = useState(
+    "Diagnose failing tests and prepare verified fix"
+  );
+  const [openbotRepo, setOpenbotRepo] = useState("");
+  const [openbotResponse, setOpenbotResponse] = useState<string | null>(null);
+  const [openbotBusy, setOpenbotBusy] = useState(false);
 
   // Real-time WebSocket & SSE Telemetry listener
   useEffect(() => {
@@ -498,6 +577,190 @@ export default function Home() {
     }
   }
 
+  async function calculateCallGraph() {
+    if (!repository.trim() || !callGraphTarget.trim()) {
+      alert("Please enter both Repository Path and Symbol / File target.");
+      return;
+    }
+    setCallGraphBusy(true);
+    try {
+      const res = await fetch(`${API}/api/v1/repository/call-graph`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          repository: repository.trim(),
+          target: callGraphTarget.trim(),
+        }),
+      });
+      if (res.ok) {
+        setCallGraphTrace(await res.json());
+      } else {
+        const err = await res.json();
+        alert(`Call graph error: ${err.detail || "Failed"}`);
+      }
+    } catch (err) {
+      alert(`Request failed: ${err}`);
+    } finally {
+      setCallGraphBusy(false);
+    }
+  }
+
+  async function enqueueTask() {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API}/api/v1/queue/enqueue`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          task: {
+            title,
+            description,
+            repository: repository.trim() || null,
+            dry_run: dryRun,
+            auto_approve: autoApprove,
+            mode: taskMode,
+            run_tests: taskMode === "solve",
+            model_provider: modelProvider.trim() || null,
+            model_name: modelName.trim() || null,
+            use_worktree: useWorktree,
+          },
+          priority: 7,
+          source: "dashboard",
+        }),
+      });
+      if (res.ok) {
+        const job = await res.json();
+        setLiveLogs((prev) => [
+          ...prev,
+          {
+            time: new Date().toLocaleTimeString(),
+            type: "queue:enqueued",
+            message: `Job ${job.job_id} queued (run ${job.run_id})`,
+          },
+        ]);
+        loadQueue();
+        loadRuns();
+      }
+    } catch (err) {
+      alert(`Enqueue failed: ${err}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function loadQueue() {
+    try {
+      const res = await fetch(`${API}/api/v1/queue/jobs`);
+      if (res.ok) {
+        const data = await res.json();
+        setQueueStats(data.stats || {});
+        setQueueJobs(data.jobs || []);
+      }
+    } catch {
+      // offline
+    }
+  }
+
+  async function processNextQueuedJob() {
+    setQueueBusy(true);
+    try {
+      const res = await fetch(`${API}/api/v1/queue/process-next`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ worker_id: "ui-worker-1" }),
+      });
+      if (res.ok) {
+        await loadQueue();
+        await loadRuns();
+      }
+    } catch (err) {
+      alert(`Worker step failed: ${err}`);
+    } finally {
+      setQueueBusy(false);
+    }
+  }
+
+  async function loadLatestSweBench() {
+    try {
+      const res = await fetch(`${API}/api/v1/evaluations/swe-bench/latest`);
+      if (res.ok) setSweReport(await res.json());
+    } catch {
+      // none yet
+    }
+  }
+
+  async function runSweBench(event: FormEvent) {
+    event.preventDefault();
+    setSweBusy(true);
+    try {
+      const res = await fetch(`${API}/api/v1/evaluations/swe-bench/run`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          dataset_path: sweDatasetPath.trim(),
+          workspace_dir: sweWorkspaceDir.trim(),
+          model_provider: modelProvider.trim() || null,
+          model_name: modelName.trim() || null,
+        }),
+      });
+      if (res.ok) {
+        setSweReport(await res.json());
+      } else {
+        const err = await res.json();
+        alert(`SWE-bench error: ${err.detail || res.status}`);
+      }
+    } catch (err) {
+      alert(`SWE-bench failed: ${err}`);
+    } finally {
+      setSweBusy(false);
+    }
+  }
+
+  async function loadOpenBotManifest() {
+    try {
+      const res = await fetch(`${API}/api/v1/integrations/openbot/manifest`);
+      if (res.ok) setOpenbotManifest(await res.json());
+    } catch {
+      // offline
+    }
+  }
+
+  async function triggerOpenBotWebhook(event: FormEvent) {
+    event.preventDefault();
+    setOpenbotBusy(true);
+    try {
+      const res = await fetch(`${API}/api/v1/integrations/openbot/webhook`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "X-OpenBot-Event": openbotEvent,
+        },
+        body: JSON.stringify({
+          title: openbotPrompt.slice(0, 80),
+          prompt: openbotPrompt,
+          repository: openbotRepo.trim() || repository.trim() || null,
+          async: true,
+        }),
+      });
+      const text = await res.text();
+      setOpenbotResponse(text);
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed.run_id) {
+          const detail = await fetch(`${API}/api/v1/runs/${parsed.run_id}`);
+          if (detail.ok) setResult(await detail.json());
+          loadRuns();
+        }
+      } catch {
+        // ignore non-json
+      }
+    } catch (err) {
+      setOpenbotResponse(String(err));
+    } finally {
+      setOpenbotBusy(false);
+    }
+  }
+
   async function runDeliberationCouncil(event: FormEvent) {
     event.preventDefault();
     setDelibBusy(true);
@@ -551,6 +814,22 @@ export default function Home() {
     a.download = `distillation_dataset_${Date.now()}.jsonl`;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  async function generateOllamaModelfile() {
+    setDistillBusy(true);
+    try {
+      const modelParam = encodeURIComponent(modelName.trim() || "qwen2.5-coder:7b");
+      const res = await fetch(`${API}/api/v1/distillation/modelfile?base_model=${modelParam}`);
+      if (res.ok) {
+        const data = await res.json();
+        setModelfilePreview(data.modelfile || "");
+      }
+    } catch (err) {
+      alert(`Modelfile error: ${err}`);
+    } finally {
+      setDistillBusy(false);
+    }
   }
 
   async function analyzeDiff() {
@@ -637,6 +916,25 @@ export default function Home() {
           }}
         >
           Model Distillation
+        </button>
+        <button
+          className={`tab ${activeTab === "fleet" ? "active" : ""}`}
+          onClick={() => {
+            setActiveTab("fleet");
+            loadQueue();
+            loadLatestSweBench();
+          }}
+        >
+          Fleet &amp; SWE-bench
+        </button>
+        <button
+          className={`tab ${activeTab === "openbot" ? "active" : ""}`}
+          onClick={() => {
+            setActiveTab("openbot");
+            if (!openbotManifest) loadOpenBotManifest();
+          }}
+        >
+          OpenBot Integration
         </button>
         <button
           className={`tab ${activeTab === "diff" ? "active" : ""}`}
@@ -776,9 +1074,19 @@ export default function Home() {
               </label>
             </div>
 
-            <button type="submit" disabled={busy}>
-              {busy ? "Executing Task..." : "Dispatch Task"}
-            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="submit" disabled={busy} style={{ flex: 1 }}>
+                {busy ? "Executing Task..." : "Dispatch Task"}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={enqueueTask}
+                style={{ background: "#334155" }}
+              >
+                Enqueue Worker
+              </button>
+            </div>
 
             {/* Recent Runs History */}
             {recentRuns.length > 0 && (
@@ -873,6 +1181,29 @@ export default function Home() {
                           )}
                         </div>
                       )}
+                      {(() => {
+                        const pendingDiff = (result.plan || [])
+                          .map((s) => (s.inputs?.diff || s.inputs?.patch) as string | undefined)
+                          .find((d) => typeof d === "string" && d.trim().length > 0);
+                        return pendingDiff ? (
+                          <pre
+                            style={{
+                              marginTop: 10,
+                              padding: 10,
+                              background: "#020408",
+                              border: "1px solid #334155",
+                              borderRadius: 6,
+                              fontSize: 11,
+                              color: "#cbd5e1",
+                              maxHeight: 200,
+                              overflow: "auto",
+                              whiteSpace: "pre-wrap",
+                            }}
+                          >
+                            {pendingDiff}
+                          </pre>
+                        ) : null;
+                      })()}
                     </div>
                     <div className="approval-actions" style={{ display: "flex", gap: 8 }}>
                       <button type="button" onClick={approveAndResume} disabled={busy}>
@@ -1105,6 +1436,40 @@ export default function Home() {
                 </div>
               </div>
             )}
+
+            <div style={{ marginTop: 24, borderTop: "1px solid #1f2b3b", paddingTop: 16 }}>
+              <div className="panel-title">Cross-File AST Call Graph Trace</div>
+              <label htmlFor="callgraph-target">Symbol, Qualified Node, or File</label>
+              <input
+                id="callgraph-target"
+                value={callGraphTarget}
+                onChange={(e) => setCallGraphTarget(e.target.value)}
+                placeholder="e.g. calculate_unit_average or billing/pricing.py"
+              />
+              <button
+                type="button"
+                onClick={calculateCallGraph}
+                disabled={callGraphBusy}
+                style={{ marginTop: 10 }}
+              >
+                {callGraphBusy ? "Tracing Callers & Callees..." : "Trace Call Graph"}
+              </button>
+              {callGraphTrace && (
+                <div style={{ marginTop: 12, fontSize: 12 }}>
+                  <div style={{ color: "#94a3b8" }}>
+                    Call Edges Indexed: <strong>{callGraphTrace.call_edges}</strong>
+                  </div>
+                  <div style={{ marginTop: 6, color: "#38bdf8" }}>
+                    Upstream Callers ({callGraphTrace.upstream_callers.length}):{" "}
+                    <code>{callGraphTrace.upstream_callers.join(", ") || "None"}</code>
+                  </div>
+                  <div style={{ marginTop: 4, color: "#34d399" }}>
+                    Downstream Callees ({callGraphTrace.downstream_callees.length}):{" "}
+                    <code>{callGraphTrace.downstream_callees.join(", ") || "None"}</code>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Repository Summary Panel */}
@@ -1295,6 +1660,14 @@ export default function Home() {
               </button>
               <button
                 type="button"
+                onClick={generateOllamaModelfile}
+                disabled={distillBusy}
+                style={{ background: "#475569" }}
+              >
+                Build Ollama Modelfile
+              </button>
+              <button
+                type="button"
                 onClick={downloadDistillationJsonl}
                 disabled={distillRecords.length === 0}
                 style={{ background: "#0284c7" }}
@@ -1303,6 +1676,24 @@ export default function Home() {
               </button>
             </div>
           </div>
+          {modelfilePreview && (
+            <pre
+              style={{
+                marginTop: 12,
+                padding: 12,
+                background: "#020408",
+                border: "1px solid #334155",
+                borderRadius: 6,
+                fontSize: 11,
+                color: "#e2e8f0",
+                maxHeight: 220,
+                overflow: "auto",
+                whiteSpace: "pre-wrap",
+              }}
+            >
+              {modelfilePreview}
+            </pre>
+          )}
           <p className="hint">
             Harvests verified agent trajectories with 100% passing verification checks from durable SQLite checkpoints and formats them into standard ChatML JSONL pairs for fine-tuning smaller 7B/14B coding models.
           </p>
@@ -1342,6 +1733,192 @@ export default function Home() {
               </div>
             </div>
           )}
+        </section>
+      )}
+
+      {/* TAB 4B: FLEET QUEUE & SWE-BENCH */}
+      {activeTab === "fleet" && (
+        <section className="grid">
+          <div className="panel">
+            <div className="panel-title">
+              <span>Durable Task Queue &amp; Workers</span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button type="button" onClick={loadQueue}>
+                  Refresh
+                </button>
+                <button type="button" onClick={processNextQueuedJob} disabled={queueBusy}>
+                  {queueBusy ? "Processing..." : "Process Next Job"}
+                </button>
+              </div>
+            </div>
+            <div className="summary-badges" style={{ marginTop: 10 }}>
+              <span className="badge">Queued: {queueStats.queued ?? 0}</span>
+              <span className="badge">Running: {queueStats.running ?? 0}</span>
+              <span className="badge">Completed: {queueStats.completed ?? 0}</span>
+              <span className="badge">Dead Letter: {queueStats.dead_letter ?? 0}</span>
+            </div>
+            <div style={{ marginTop: 16, display: "grid", gap: 8 }}>
+              {queueJobs.length === 0 ? (
+                <div className="empty">No queued jobs yet. Enqueue a task from Execution Control or OpenBot.</div>
+              ) : (
+                queueJobs.map((j) => (
+                  <div key={j.job_id} className="timeline-item">
+                    <div style={{ display: "flex", justifyContent: "space-between" }}>
+                      <strong>[{j.job_id}] {j.task?.title}</strong>
+                      <span className={`status ${j.status}`}>{j.status}</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "#94a3b8", marginTop: 4 }}>
+                      Run: <code>{j.run_id}</code> · Priority: {j.priority} · Attempts: {j.attempts}/{j.max_attempts} · Source: {j.source}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <form className="panel" onSubmit={runSweBench}>
+            <div className="panel-title">SWE-bench Automated Harness</div>
+            <label htmlFor="swe-ds">Dataset File (.json or .jsonl)</label>
+            <input
+              id="swe-ds"
+              value={sweDatasetPath}
+              onChange={(e) => setSweDatasetPath(e.target.value)}
+              placeholder="C:/path/to/swe_bench_lite.jsonl"
+              required
+            />
+            <label htmlFor="swe-ws" style={{ marginTop: 10 }}>Target Repository Checkout</label>
+            <input
+              id="swe-ws"
+              value={sweWorkspaceDir}
+              onChange={(e) => setSweWorkspaceDir(e.target.value)}
+              placeholder="C:/path/to/repo"
+              required
+            />
+            <button type="submit" disabled={sweBusy} style={{ marginTop: 14 }}>
+              {sweBusy ? "Running SWE-bench..." : "Run SWE-bench Suite"}
+            </button>
+            {sweReport && (
+              <div style={{ marginTop: 16 }}>
+                <div className="badge">
+                  Resolved: {sweReport.resolved_instances}/{sweReport.total_instances} (
+                  {Math.round(sweReport.resolve_rate * 100)}%)
+                </div>
+                <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
+                  {sweReport.results.map((r) => (
+                    <div key={r.instance_id} className="timeline-item">
+                      <strong>{r.instance_id}</strong> —{" "}
+                      <span style={{ color: r.resolved ? "#34d399" : "#f87171" }}>
+                        {r.resolved ? "RESOLVED" : r.agent_status}
+                      </span>
+                      <div style={{ fontSize: 11, color: "#94a3b8" }}>{r.details}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </form>
+        </section>
+      )}
+
+      {/* TAB 4C: OPENBOT INTEGRATION */}
+      {activeTab === "openbot" && (
+        <section className="grid">
+          <div className="panel">
+            <div className="panel-title">
+              <span>OpenBot Protocol &amp; ACP Manifest</span>
+              <button type="button" onClick={loadOpenBotManifest}>
+                Reload Manifest
+              </button>
+            </div>
+            {openbotManifest ? (
+              <div style={{ marginTop: 10, fontSize: 12 }}>
+                <div>
+                  Protocol: <code>{openbotManifest.protocol}</code> · Agent:{" "}
+                  <code>{openbotManifest.agent_id}</code>
+                </div>
+                <div style={{ marginTop: 8, color: "#94a3b8" }}>Endpoints:</div>
+                <pre
+                  style={{
+                    background: "#020408",
+                    padding: 10,
+                    borderRadius: 6,
+                    fontSize: 11,
+                    overflow: "auto",
+                  }}
+                >
+                  {JSON.stringify(openbotManifest.endpoints, null, 2)}
+                </pre>
+                <div style={{ marginTop: 8, color: "#94a3b8" }}>Routine Template:</div>
+                <pre
+                  style={{
+                    background: "#020408",
+                    padding: 10,
+                    borderRadius: 6,
+                    fontSize: 11,
+                    overflow: "auto",
+                  }}
+                >
+                  {JSON.stringify(openbotManifest.openbot_routine_template, null, 2)}
+                </pre>
+              </div>
+            ) : (
+              <div className="empty">Loading OpenBot capability manifest...</div>
+            )}
+          </div>
+
+          <form className="panel" onSubmit={triggerOpenBotWebhook}>
+            <div className="panel-title">Simulate OpenBot Webhook Dispatch</div>
+            <label htmlFor="ob-event">X-OpenBot-Event</label>
+            <select
+              id="ob-event"
+              value={openbotEvent}
+              onChange={(e) => setOpenbotEvent(e.target.value)}
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                background: "#090e16",
+                border: "1px solid #1f2b3b",
+                borderRadius: 6,
+                color: "#e2e8f0",
+              }}
+            >
+              <option value="routine.triggered">routine.triggered</option>
+              <option value="chat.command">chat.command</option>
+              <option value="ci.failed">ci.failed</option>
+              <option value="ping">ping</option>
+            </select>
+            <label htmlFor="ob-prompt" style={{ marginTop: 10 }}>Prompt / Command</label>
+            <textarea
+              id="ob-prompt"
+              value={openbotPrompt}
+              onChange={(e) => setOpenbotPrompt(e.target.value)}
+              required
+            />
+            <label htmlFor="ob-repo" style={{ marginTop: 10 }}>Repository Path (Optional)</label>
+            <input
+              id="ob-repo"
+              value={openbotRepo}
+              onChange={(e) => setOpenbotRepo(e.target.value)}
+              placeholder="C:/path/to/repo"
+            />
+            <button type="submit" disabled={openbotBusy} style={{ marginTop: 14 }}>
+              {openbotBusy ? "Dispatching to Webhook..." : "Send OpenBot Webhook"}
+            </button>
+            {openbotResponse && (
+              <pre
+                style={{
+                  marginTop: 12,
+                  padding: 10,
+                  background: "#020408",
+                  borderRadius: 6,
+                  fontSize: 11,
+                  whiteSpace: "pre-wrap",
+                }}
+              >
+                {openbotResponse}
+              </pre>
+            )}
+          </form>
         </section>
       )}
 

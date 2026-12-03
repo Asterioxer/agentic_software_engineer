@@ -4,9 +4,10 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,16 +22,22 @@ from .codegraph import CodeGraph
 from .critic import review_diff, review_workspace
 from .deliberation import DeliberationCouncil
 from .distillation import DatasetExporter
-from .domain import RunCheckpoint, RunStatus, TaskSpec
-from .evaluation import IndependentEvaluator
+from .domain import QueuedJob, RunCheckpoint, RunStatus, TaskSpec
+from .evaluation import IndependentEvaluator, SWEBenchRunner
 from .integrations import (
+    OpenBotClient,
+    build_openbot_manifest,
     format_github_pr_comment,
+    notify_openbot_callback,
     parse_github_event,
+    parse_openbot_event,
     verify_github_signature,
+    verify_openbot_signature,
 )
 from .llm import build_advisor
 from .policy import ToolPolicy
 from .providers import DeterministicProvider, PlanRequest
+from .queue import TaskQueueManager
 from .runner import AgentRun, resume_run
 from .security import SecurityHeadersMiddleware, allowed_origins
 from .store import get_default_store
@@ -69,7 +76,64 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 _registry = build_default_registry()
 _policy = ToolPolicy()
 _store = get_default_store()
-_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_queue = TaskQueueManager(store=_store, registry=_registry, policy=_policy)
+_BACKGROUND_THREADS: set[threading.Thread] = set()
+
+
+def _launch_background(fn: Callable[[], None]) -> None:
+    def _runner() -> None:
+        try:
+            fn()
+        finally:
+            _BACKGROUND_THREADS.discard(threading.current_thread())
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    _BACKGROUND_THREADS.add(thread)
+    thread.start()
+
+
+def _launch_async_run(task: TaskSpec) -> str:
+    run_id = uuid.uuid4().hex[:12]
+    initial_cp = RunCheckpoint(
+        run_id=run_id,
+        task=task,
+        status=RunStatus.INTAKE,
+        max_retries=task.max_retries,
+    )
+    _store.save_checkpoint(initial_cp)
+
+    def _run_background() -> None:
+        res = AgentRun(
+            task,
+            _registry,
+            _policy,
+            run_id=run_id,
+            store=_store,
+            existing_checkpoint=initial_cp,
+        ).execute()
+        _emit_openbot_result_callback(task, res)
+
+    _launch_background(_run_background)
+    return run_id
+
+
+def _emit_openbot_result_callback(task: TaskSpec, result: dict[str, Any]) -> None:
+    cb = task.callback_url or os.getenv("OPENBOT_CALLBACK_URL")
+    if not cb:
+        return
+    status = str(result.get("status", "unknown"))
+    notify_openbot_callback(
+        callback_url=cb,
+        event_type=f"run.{status}",
+        payload={
+            "run_id": result.get("run_id"),
+            "status": status,
+            "task_title": task.title,
+            "session_id": task.external_session_id,
+            "approval_request": result.get("approval_request"),
+            "failure_diagnosis": result.get("failure_diagnosis"),
+        },
+    )
 
 
 class RunRequest(BaseModel):
@@ -115,28 +179,7 @@ def create_run(request: RunRequest) -> dict[str, object]:
 
 @app.post("/api/v1/runs/async")
 async def create_run_async(request: RunRequest) -> JSONResponse:
-    run_id = uuid.uuid4().hex[:12]
-    initial_cp = RunCheckpoint(
-        run_id=run_id,
-        task=request.task,
-        status=RunStatus.INTAKE,
-        max_retries=request.task.max_retries,
-    )
-    _store.save_checkpoint(initial_cp)
-
-    def _run_background() -> None:
-        AgentRun(
-            request.task,
-            _registry,
-            _policy,
-            run_id=run_id,
-            store=_store,
-            existing_checkpoint=initial_cp,
-        ).execute()
-
-    bg_task = asyncio.create_task(asyncio.to_thread(_run_background))
-    _BACKGROUND_TASKS.add(bg_task)
-    bg_task.add_done_callback(_BACKGROUND_TASKS.discard)
+    run_id = _launch_async_run(request.task)
     return JSONResponse(
         status_code=202, content={"run_id": run_id, "status": RunStatus.INTAKE.value}
     )
@@ -262,6 +305,9 @@ async def websocket_run_endpoint(websocket: WebSocket, run_id: str) -> None:
                         store=_store,
                         expected_fingerprint=data.get("plan_fingerprint"),
                     )
+                    cp_after = _store.get_checkpoint(run_id)
+                    if cp_after:
+                        await asyncio.to_thread(_emit_openbot_result_callback, cp_after.task, res)
                     await websocket.send_json(
                         {
                             "event_type": "action_result",
@@ -319,7 +365,7 @@ async def websocket_run_endpoint(websocket: WebSocket, run_id: str) -> None:
 @app.post("/api/v1/runs/{run_id}/resume")
 def resume(run_id: str, request: ResumeRequest) -> dict[str, object]:
     try:
-        return resume_run(
+        res = resume_run(
             run_id=run_id,
             approved=request.approved,
             registry=_registry,
@@ -327,6 +373,10 @@ def resume(run_id: str, request: ResumeRequest) -> dict[str, object]:
             store=_store,
             expected_fingerprint=request.plan_fingerprint,
         )
+        cp_after = _store.get_checkpoint(run_id)
+        if cp_after:
+            _emit_openbot_result_callback(cp_after.task, res)
+        return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -486,9 +536,302 @@ def export_dataset(limit: int = 1000) -> dict[str, Any]:
     return {"total_records": len(records), "records": records}
 
 
+@app.get("/api/v1/distillation/modelfile")
+def export_ollama_modelfile(base_model: str = "qwen2.5-coder:7b", limit: int = 5) -> dict[str, Any]:
+    exporter = DatasetExporter(_store)
+    content = exporter.generate_ollama_modelfile(base_model=base_model, limit=limit)
+    return {"base_model": base_model, "limit": limit, "modelfile": content}
+
+
+class EnqueueRequest(BaseModel):
+    task: TaskSpec
+    priority: int = Field(default=5, ge=0, le=10)
+    source: str = Field(default="api", max_length=64)
+    callback_url: str | None = Field(default=None, max_length=1000)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+
+
+class ProcessNextRequest(BaseModel):
+    worker_id: str = Field(default="worker-api", max_length=64)
+    lease_seconds: int = Field(default=120, ge=5, le=3600)
+
+
+@app.post("/api/v1/queue/enqueue")
+def enqueue_job_endpoint(request: EnqueueRequest) -> JSONResponse:
+    job: QueuedJob = _queue.enqueue(
+        task=request.task,
+        priority=request.priority,
+        source=request.source,
+        callback_url=request.callback_url,
+        max_attempts=request.max_attempts,
+    )
+    return JSONResponse(status_code=202, content=job.model_dump())
+
+
+@app.get("/api/v1/queue/jobs")
+def list_queued_jobs(status: str | None = None, limit: int = 50) -> dict[str, Any]:
+    jobs = _store.list_jobs(status=status, limit=limit)
+    return {
+        "stats": _store.queue_stats(),
+        "jobs": [j.model_dump() for j in jobs],
+    }
+
+
+@app.get("/api/v1/queue/stats")
+def queue_stats_endpoint() -> dict[str, int]:
+    return _store.queue_stats()
+
+
+@app.post("/api/v1/queue/process-next")
+def process_next_job_endpoint(request: ProcessNextRequest | None = None) -> dict[str, Any]:
+    req = request or ProcessNextRequest()
+    processed = _queue.process_next(worker_id=req.worker_id, lease_seconds=req.lease_seconds)
+    if not processed:
+        return {"processed": False, "detail": "No eligible queued jobs available."}
+    job, res = processed
+    return {"processed": True, "job": job.model_dump(), "run_status": res.get("status")}
+
+
+@app.get("/api/v1/integrations/openbot/manifest")
+@app.get("/.well-known/agent.json")
+def openbot_manifest(request: Request) -> dict[str, Any]:
+    base_url = str(request.base_url).rstrip("/")
+    return build_openbot_manifest(base_url=base_url)
+
+
+@app.post("/api/v1/integrations/openbot/webhook")
+async def openbot_webhook(request: Request) -> JSONResponse:
+    secret = os.getenv("OPENBOT_WEBHOOK_SECRET", "")
+    sig_header = request.headers.get("X-OpenBot-Signature")
+    ts_header = request.headers.get("X-OpenBot-Timestamp")
+    body_bytes = await request.body()
+
+    if secret and not verify_openbot_signature(
+        body_bytes, sig_header, secret, timestamp_header=ts_header
+    ):
+        raise HTTPException(status_code=401, detail="Invalid OpenBot webhook signature.")
+
+    event_type = request.headers.get("X-OpenBot-Event", "routine.triggered")
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
+
+    directive = parse_openbot_event(event_type, payload)
+    if directive.action == "ping":
+        return JSONResponse(
+            status_code=200,
+            content={"status": "pong", "agent": "agentic-software-engineer", "event": event_type},
+        )
+    if directive.action == "ignore":
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ignored", "event": event_type, "reason": directive.reason},
+        )
+    if directive.action in ("approve", "reject"):
+        if not directive.run_id:
+            raise HTTPException(
+                status_code=400, detail="run_id is required for approval decisions."
+            )
+        try:
+            res = resume_run(
+                run_id=directive.run_id,
+                approved=(directive.action == "approve"),
+                registry=_registry,
+                policy=_policy,
+                store=_store,
+                expected_fingerprint=directive.plan_fingerprint,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if directive.callback_url:
+            cp = _store.get_checkpoint(directive.run_id)
+            if cp:
+                _emit_openbot_result_callback(
+                    cp.task.model_copy(update={"callback_url": directive.callback_url}),
+                    res,
+                )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "processed",
+                "action": directive.action,
+                "run_id": directive.run_id,
+                "run_status": res.get("status"),
+            },
+        )
+    if directive.action == "cancel":
+        if not directive.run_id:
+            raise HTTPException(status_code=400, detail="run_id is required for cancel.")
+        _store.cancel_run(directive.run_id, reason=directive.reason or "Cancelled by OpenBot")
+        get_event_bus().publish(
+            run_id=directive.run_id,
+            event_type="status:failed",
+            payload={"status": "failed", "message": "Cancelled via OpenBot webhook"},
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "cancelled", "run_id": directive.run_id},
+        )
+    if directive.action == "steer":
+        if not directive.run_id or not directive.guidance:
+            raise HTTPException(
+                status_code=400, detail="run_id and guidance are required for steer."
+            )
+        cp = _store.get_checkpoint(directive.run_id)
+        if not cp:
+            raise HTTPException(status_code=404, detail=f"Run '{directive.run_id}' not found.")
+        cp.operator_guidance.append(directive.guidance)
+        _store.save_checkpoint(cp)
+        get_event_bus().publish(
+            run_id=directive.run_id,
+            event_type="operator:guidance",
+            payload={"guidance": directive.guidance, "source": "openbot", "timestamp": time.time()},
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "guidance_recorded",
+                "run_id": directive.run_id,
+                "guidance": directive.guidance,
+            },
+        )
+
+    task_spec = directive.task
+    if task_spec is None:
+        raise HTTPException(status_code=400, detail="Missing task specification.")
+
+    if directive.enqueue:
+        job = _queue.enqueue(
+            task=task_spec,
+            source="openbot",
+            callback_url=directive.callback_url,
+        )
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "queued",
+                "job_id": job.job_id,
+                "run_id": job.run_id,
+                "event": event_type,
+                "ws_path": f"/api/v1/ws/runs/{job.run_id}",
+                "sse_path": f"/api/v1/runs/{job.run_id}/stream",
+            },
+        )
+
+    if directive.async_mode:
+        run_id = _launch_async_run(task_spec)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "status": "accepted",
+                "run_id": run_id,
+                "event": event_type,
+                "ws_path": f"/api/v1/ws/runs/{run_id}",
+                "sse_path": f"/api/v1/runs/{run_id}/stream",
+            },
+        )
+
+    res = AgentRun(task_spec, _registry, _policy, store=_store).execute()
+    _emit_openbot_result_callback(task_spec, res)
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "processed",
+            "event": event_type,
+            "run_id": res.get("run_id"),
+            "run_status": res.get("status"),
+            "pr_comment": format_github_pr_comment(res),
+        },
+    )
+
+
+class OpenBotRegisterRequest(BaseModel):
+    openbot_api_url: str | None = None
+    openbot_api_key: str | None = None
+    name: str = "Agentic Software Engineer"
+    callback_url: str
+    events: list[str] = Field(
+        default_factory=lambda: ["routine.triggered", "chat.command", "ci.failed"]
+    )
+
+
+@app.post("/api/v1/integrations/openbot/register")
+def register_with_openbot(request: OpenBotRegisterRequest) -> dict[str, Any]:
+    client = OpenBotClient(
+        base_url=request.openbot_api_url,
+        api_key=request.openbot_api_key,
+    )
+    if not client.configured:
+        raise HTTPException(
+            status_code=400,
+            detail="OpenBot API URL and API key are required (pass in request or set OPENBOT_API_URL / OPENBOT_API_KEY).",
+        )
+    try:
+        res = client.register_webhook_routine(
+            name=request.name,
+            callback_url=request.callback_url,
+            events=request.events,
+        )
+        return {"registered": True, "response": res}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"OpenBot registration failed: {exc}") from exc
+
+
+class SWEBenchRunRequest(BaseModel):
+    dataset_path: str
+    workspace_dir: str
+    limit: int = Field(default=5, ge=1, le=100)
+    auto_approve: bool = True
+    model_provider: str | None = None
+    model_name: str | None = None
+    isolate_worktree: bool = True
+
+
+@app.post("/api/v1/evaluations/swe-bench/run")
+def run_swe_bench_endpoint(request: SWEBenchRunRequest) -> dict[str, Any]:
+    ds_path = Path(request.dataset_path).resolve()
+    ws_path = Path(request.workspace_dir).resolve()
+    if not ds_path.is_file():
+        raise HTTPException(status_code=400, detail="SWE-bench dataset file does not exist.")
+    if not ws_path.is_dir():
+        raise HTTPException(status_code=400, detail="Target workspace directory does not exist.")
+
+    instances = SWEBenchRunner.load_instances_from_file(ds_path)[: request.limit]
+    runner = SWEBenchRunner()
+    report = runner.run_benchmark(
+        instances=instances,
+        workspace_dir=ws_path,
+        auto_approve=request.auto_approve,
+        model_provider=request.model_provider,
+        model_name=request.model_name,
+        isolate_worktree=request.isolate_worktree,
+    )
+    return report.to_dict()
+
+
 class BlastRadiusRequest(BaseModel):
     repository: str
     target_file: str
+
+
+class CallGraphRequest(BaseModel):
+    repository: str
+    target: str
+    max_depth: int = Field(default=3, ge=1, le=8)
+
+
+@app.post("/api/v1/repository/call-graph")
+def calculate_call_graph(request: CallGraphRequest) -> dict[str, Any]:
+    repo_path = Path(request.repository).resolve()
+    if not repo_path.is_dir():
+        raise HTTPException(status_code=400, detail="Repository path does not exist.")
+    graph = CodeGraph(repo_path).build()
+    trace = graph.get_call_trace(request.target, max_depth=request.max_depth)
+    return {
+        **trace,
+        "call_edges": graph.summary().get("call_edges", 0),
+    }
 
 
 @app.post("/api/v1/repository/blast-radius")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -9,8 +10,10 @@ from .codegraph import CodeGraph
 from .critic import review_diff, review_workspace
 from .distillation.exporter import DatasetExporter
 from .domain import RunStatus, TaskSpec
-from .evaluation import IndependentEvaluator
+from .evaluation import IndependentEvaluator, SWEBenchRunner
+from .integrations import build_openbot_manifest
 from .policy import ToolPolicy
+from .queue import TaskQueueManager, WorkerPool
 from .repository_service import summarize_repository
 from .runner import AgentRun, resume_run
 from .store import RunStore, get_default_store
@@ -268,7 +271,13 @@ def cmd_graph(args: argparse.Namespace) -> int:
         print(f"Error: Repository path '{args.repo}' does not exist.")
         return 1
     graph = CodeGraph(repo_path).build()
-    if args.target:
+    if getattr(args, "trace", None):
+        trace = graph.get_call_trace(args.trace)
+        print(f"\n[Cross-File Call Trace: {trace['target']}]")
+        print(f"Seed Nodes: {trace['seed_nodes']}")
+        print(f"Upstream Callers: {trace['upstream_callers']}")
+        print(f"Downstream Callees: {trace['downstream_callees']}")
+    elif args.target:
         radius = graph.get_blast_radius(args.target)
         print(f"\n[Architectural Blast Radius: {radius.target_file}]")
         print(f"Impact Level: {radius.impact_level}")
@@ -288,7 +297,67 @@ def cmd_graph(args: argparse.Namespace) -> int:
         print(f"Unique Symbols: {summ.get('unique_symbols')}")
         print(f"Definitions Count: {summ.get('definitions_count')}")
         print(f"Dependency Edges: {summ.get('dependency_edges')}")
+        print(f"Call Edges: {summ.get('call_edges')}")
     return 0
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    store = RunStore(args.db) if args.db else get_default_store()
+    qm = TaskQueueManager(store=store)
+    if args.queue_cmd == "stats":
+        print(json.dumps(store.queue_stats(), indent=2))
+        return 0
+    if args.queue_cmd == "enqueue":
+        spec = TaskSpec(
+            title=args.title,
+            description=args.desc or args.title,
+            repository=args.repo,
+            dry_run=not args.no_dry_run,
+            auto_approve=args.auto_approve,
+            mode=args.mode,
+            run_tests=(args.mode == "solve"),
+            use_worktree=args.worktree,
+        )
+        job = qm.enqueue(spec, priority=args.priority, source="cli")
+        print(f"Enqueued job {job.job_id} (run_id={job.run_id}, priority={job.priority})")
+        return 0
+    if args.queue_cmd == "drain":
+        pool = WorkerPool(queue_manager=qm, num_workers=args.workers)
+        stats = pool.drain(timeout=args.timeout)
+        print(
+            f"Worker pool finished: processed={stats.processed}, "
+            f"completed={stats.completed}, failed={stats.failed}"
+        )
+        return 0
+    return 1
+
+
+def cmd_openbot(args: argparse.Namespace) -> int:
+    if args.openbot_cmd == "manifest":
+        print(json.dumps(build_openbot_manifest(base_url=args.base_url), indent=2))
+        return 0
+    return 1
+
+
+def cmd_swe_bench(args: argparse.Namespace) -> int:
+    ds_path = Path(args.dataset).resolve()
+    ws_path = Path(args.repo).resolve()
+    if not ds_path.is_file() or not ws_path.is_dir():
+        print("Error: Valid --dataset file and --repo directory are required.")
+        return 1
+    instances = SWEBenchRunner.load_instances_from_file(ds_path)[: args.limit]
+    runner = SWEBenchRunner(output_dir=args.out)
+    report = runner.run_benchmark(
+        instances,
+        workspace_dir=ws_path,
+        model_provider=args.provider,
+        model_name=args.model,
+    )
+    print(
+        f"\n[SWE-bench Harness] Resolved {report.resolved_instances}/{report.total_instances} "
+        f"({report.resolve_rate:.1%})"
+    )
+    return 0 if report.resolved_instances == report.total_instances else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -421,7 +490,52 @@ def build_parser() -> argparse.ArgumentParser:
     p_graph.add_argument(
         "--target", help="Specific target file to compute blast radius for", default=None
     )
+    p_graph.add_argument(
+        "--trace", help="Trace callers and callees for symbol or file", default=None
+    )
     p_graph.set_defaults(func=cmd_graph)
+
+    # queue
+    p_queue = subparsers.add_parser("queue", help="Manage durable SQLite worker task queue")
+    q_sub = p_queue.add_subparsers(dest="queue_cmd", required=True)
+    p_q_stats = q_sub.add_parser("stats", help="Show queue counters")
+    p_q_stats.add_argument("--db", default=None)
+    p_q_stats.set_defaults(func=cmd_queue)
+
+    p_q_enq = q_sub.add_parser("enqueue", help="Enqueue task for background worker pool")
+    p_q_enq.add_argument("title", help="Task title")
+    p_q_enq.add_argument("--desc", default=None)
+    p_q_enq.add_argument("--repo", default=None)
+    p_q_enq.add_argument("--mode", choices=["auto", "plan", "solve"], default="solve")
+    p_q_enq.add_argument("--priority", type=int, default=5)
+    p_q_enq.add_argument("--worktree", action="store_true")
+    p_q_enq.add_argument("--no-dry-run", action="store_true")
+    p_q_enq.add_argument("--auto-approve", action="store_true")
+    p_q_enq.add_argument("--db", default=None)
+    p_q_enq.set_defaults(func=cmd_queue)
+
+    p_q_drain = q_sub.add_parser("drain", help="Run worker pool until queue drains")
+    p_q_drain.add_argument("--workers", type=int, default=2)
+    p_q_drain.add_argument("--timeout", type=float, default=30.0)
+    p_q_drain.add_argument("--db", default=None)
+    p_q_drain.set_defaults(func=cmd_queue)
+
+    # openbot
+    p_ob = subparsers.add_parser("openbot", help="OpenBot protocol manifest and helpers")
+    ob_sub = p_ob.add_subparsers(dest="openbot_cmd", required=True)
+    p_ob_man = ob_sub.add_parser("manifest", help="Print OpenBot ACP manifest JSON")
+    p_ob_man.add_argument("--base-url", default="http://localhost:8000")
+    p_ob_man.set_defaults(func=cmd_openbot)
+
+    # swe-bench
+    p_sb = subparsers.add_parser("swe-bench", help="Run SWE-bench dataset benchmark")
+    p_sb.add_argument("--dataset", required=True, help="Path to .json or .jsonl dataset")
+    p_sb.add_argument("--repo", required=True, help="Target workspace checkout path")
+    p_sb.add_argument("--limit", type=int, default=5)
+    p_sb.add_argument("--provider", default=None)
+    p_sb.add_argument("--model", default=None)
+    p_sb.add_argument("--out", default="evaluation_reports")
+    p_sb.set_defaults(func=cmd_swe_bench)
 
     return parser
 

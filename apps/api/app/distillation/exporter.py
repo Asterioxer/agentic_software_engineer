@@ -54,14 +54,28 @@ class DatasetExporter:
                 tool_label = f" (tool: {step.tool})" if step.tool else ""
                 assistant_parts.append(f"- [{step.id}]{tool_label}: {step.description}")
 
-            # Include operations
+            # Include operations & synthesized patches / diffs
             ops = self.store.list_operations_for_run(run_id)
+            patch_diffs: list[str] = []
             if ops:
                 assistant_parts.append("\n### Applied Operations:")
                 for op in ops:
                     assistant_parts.append(
                         f"- Operation {op.operation_id} [{op.tool}]: state={op.state.value}"
                     )
+                    diff_val = op.inputs.get("diff") or op.inputs.get("patch")
+                    if isinstance(diff_val, str) and diff_val.strip():
+                        patch_diffs.append(diff_val.strip())
+
+            if patch_diffs:
+                assistant_parts.append("\n### Verified Patches:")
+                for d in patch_diffs:
+                    assistant_parts.append(f"```diff\n{d}\n```")
+
+            if checkpoint.operator_guidance:
+                user_msg += "\n\nOperator Guidance:\n" + "\n".join(
+                    f"- {g}" for g in checkpoint.operator_guidance
+                )
 
             assistant_parts.append("\n### Verification Evidence:")
             for v in checkpoint.verification:
@@ -81,6 +95,7 @@ class DatasetExporter:
                         "task_title": checkpoint.task.title,
                         "verification_checks_passed": len(checkpoint.verification),
                         "operations_count": len(ops),
+                        "has_patch_diff": bool(patch_diffs),
                     },
                 }
             )
@@ -98,3 +113,37 @@ class DatasetExporter:
             f.writelines(json.dumps(rec) + "\n" for rec in records)
 
         return len(records)
+
+    def generate_ollama_modelfile(
+        self,
+        base_model: str = "qwen2.5-coder:7b",
+        limit: int = 5,
+        temperature: float = 0.1,
+    ) -> str:
+        """Package top verified trajectories into a ready-to-build local Ollama Modelfile."""
+        records = self.extract_training_records(limit=max(limit * 3, limit))
+        # Prioritize trajectories containing real unified diffs
+        ranked = sorted(
+            records,
+            key=lambda r: (
+                bool(r["metadata"].get("has_patch_diff")),
+                int(r["metadata"].get("verification_checks_passed", 0)),
+            ),
+            reverse=True,
+        )[:limit]
+
+        lines: list[str] = [
+            f"FROM {base_model}",
+            f"PARAMETER temperature {temperature}",
+            "PARAMETER num_ctx 8192",
+            (
+                'SYSTEM """You are a guarded, deterministic autonomous software engineer. '
+                'Propose minimal unified diffs and ensure all independent verification checks pass."""'
+            ),
+        ]
+        for rec in ranked:
+            for msg in rec["messages"]:
+                if msg["role"] in ("user", "assistant"):
+                    clean = str(msg["content"]).replace('"""', "'''").strip()
+                    lines.append(f'MESSAGE {msg["role"]} """{clean}"""')
+        return "\n\n".join(lines) + "\n"

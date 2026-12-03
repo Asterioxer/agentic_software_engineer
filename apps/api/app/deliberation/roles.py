@@ -38,6 +38,15 @@ class CriticVerdict:
 
 
 @dataclass(frozen=True)
+class VerificationVerdict:
+    """Deterministic verification verdict emitted by the Verifier Agent."""
+
+    passed: bool
+    checks_run: int
+    notes: str
+
+
+@dataclass(frozen=True)
 class CouncilDeliberationResult:
     """Final consensus reached by the Council of Specialized Agents."""
 
@@ -48,3 +57,4 @@ class CouncilDeliberationResult:
     code_proposals: tuple[CodeProposal, ...]
     critic_verdict: CriticVerdict
     summary: str
+    verifier_verdict: VerificationVerdict | None = None

@@ -48,18 +48,18 @@ def repair_code(
 
     system_instruction = (
         "You are an expert autonomous software engineer specializing in automated debugging and self-healing. "
-        "Your mission is to resolve the diagnosed failure by applying the smallest possible surgical fix. "
-        "Preserve existing functionality, docstrings, and comments. Return only the repaired code inside python code fences."
+        "Your mission is to resolve the diagnosed failure cleanly without breaking passing tests. "
+        "Preserve existing functionality, docstrings, and comments. Return ONLY the complete repaired Python module inside ```python``` code fences."
     )
 
     prompt = (
         f"### FAILING CODE:\n```python\n{broken_code}\n```\n\n"
         f"### ERROR / FAILURE DIAGNOSIS:\n{error_message}\n\n"
     )
-    if test_output:
+    if test_output and test_output.strip() != error_message.strip():
         prompt += f"### TEST TRACEBACK / STDOUT:\n```\n{test_output[:2000]}\n```\n\n"
 
-    prompt += "Provide the repaired code and a brief explanation."
+    prompt += "Return ONLY the complete repaired code inside ```python``` code fences."
 
     response = client.generate(
         prompt=prompt,

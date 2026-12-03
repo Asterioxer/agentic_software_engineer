@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +11,14 @@ from .domain import (
     EvidenceRecord,
     FailureCategory,
     FailureDiagnosis,
+    JobStatus,
     JournalOperation,
     OperationState,
+    QueuedJob,
     RunCheckpoint,
     RunEvent,
     RunStatus,
+    TaskSpec,
 )
 
 
@@ -105,6 +108,30 @@ class RunStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_ops_run_id ON operations(run_id);")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_ops_idempotency ON operations(idempotency_key);"
+            )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    task_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    priority INTEGER NOT NULL DEFAULT 5,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL DEFAULT 3,
+                    worker_id TEXT,
+                    lease_expires_at TEXT,
+                    available_at TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'api',
+                    callback_url TEXT,
+                    last_error TEXT,
+                    result_status TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                )
+            """)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_status_prio ON jobs(status, priority DESC, created_at ASC);"
             )
             conn.commit()
 
@@ -378,6 +405,223 @@ class RunStore:
             completed_at=row["completed_at"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+        )
+
+    # --- Durable Distributed Job Queue APIs ---
+
+    def enqueue_job(self, job: QueuedJob) -> QueuedJob:
+        now = _utc_now_iso()
+        job.created_at = job.created_at or now
+        job.updated_at = now
+        job.available_at = job.available_at or now
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, run_id, task_json, status, priority, attempts, max_attempts,
+                    worker_id, lease_expires_at, available_at, source, callback_url,
+                    last_error, result_status, created_at, updated_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.job_id,
+                    job.run_id,
+                    job.task.model_dump_json(),
+                    job.status.value,
+                    job.priority,
+                    job.attempts,
+                    job.max_attempts,
+                    job.worker_id,
+                    job.lease_expires_at,
+                    job.available_at,
+                    job.source,
+                    job.callback_url,
+                    job.last_error,
+                    job.result_status,
+                    job.created_at,
+                    job.updated_at,
+                    job.completed_at,
+                ),
+            )
+            conn.commit()
+        return job
+
+    def get_job(self, job_id: str) -> QueuedJob | None:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def list_jobs(self, status: str | None = None, limit: int = 100) -> list[QueuedJob]:
+        with self._get_connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [self._row_to_job(row) for row in rows]
+
+    def requeue_expired_leases(self) -> int:
+        now = _utc_now_iso()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            rows = conn.execute(
+                """
+                SELECT job_id, attempts, max_attempts FROM jobs
+                WHERE status IN ('leased', 'running')
+                  AND lease_expires_at IS NOT NULL
+                  AND lease_expires_at < ?
+                """,
+                (now,),
+            ).fetchall()
+            requeued = 0
+            for row in rows:
+                next_status = (
+                    JobStatus.DEAD_LETTER.value
+                    if row["attempts"] >= row["max_attempts"]
+                    else JobStatus.QUEUED.value
+                )
+                conn.execute(
+                    """
+                    UPDATE jobs SET status = ?, worker_id = NULL, lease_expires_at = NULL,
+                        last_error = 'Worker lease expired before completion.', updated_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (next_status, now, row["job_id"]),
+                )
+                if next_status == JobStatus.QUEUED.value:
+                    requeued += 1
+            conn.commit()
+            return requeued
+
+    def claim_next_job(self, worker_id: str, lease_seconds: int = 120) -> QueuedJob | None:
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'queued' AND available_at <= ?
+                ORDER BY priority DESC, created_at ASC
+                LIMIT 1
+                """,
+                (now,),
+            ).fetchone()
+            if not row:
+                conn.commit()
+                return None
+
+            job_id = row["job_id"]
+            new_attempts = int(row["attempts"]) + 1
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running', worker_id = ?, lease_expires_at = ?,
+                    attempts = ?, updated_at = ?
+                WHERE job_id = ? AND status = 'queued'
+                """,
+                (worker_id, lease_exp, new_attempts, now, job_id),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.commit()
+            return self._row_to_job(updated) if updated else None
+
+    def renew_job_lease(self, job_id: str, worker_id: str, lease_seconds: int = 120) -> bool:
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
+        with self._get_connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE job_id = ? AND worker_id = ? AND status = 'running'
+                """,
+                (lease_exp, now, job_id, worker_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def complete_job(self, job_id: str, result_status: str) -> None:
+        now = _utc_now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, result_status = ?, lease_expires_at = NULL,
+                    updated_at = ?, completed_at = ?
+                WHERE job_id = ?
+                """,
+                (JobStatus.COMPLETED.value, result_status, now, now, job_id),
+            )
+            conn.commit()
+
+    def fail_job(
+        self, job_id: str, error: str, retry_delay_seconds: float = 0.0
+    ) -> QueuedJob | None:
+        now_dt = datetime.now(UTC)
+        now = now_dt.isoformat()
+        next_avail = (now_dt + timedelta(seconds=max(0.0, retry_delay_seconds))).isoformat()
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            attempts = int(row["attempts"])
+            max_attempts = int(row["max_attempts"])
+            next_status = (
+                JobStatus.DEAD_LETTER.value if attempts >= max_attempts else JobStatus.QUEUED.value
+            )
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = ?, worker_id = NULL, lease_expires_at = NULL,
+                    available_at = ?, last_error = ?, updated_at = ?
+                WHERE job_id = ?
+                """,
+                (next_status, next_avail, error[:2000], now, job_id),
+            )
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            conn.commit()
+            return self._row_to_job(updated) if updated else None
+
+    def queue_stats(self) -> dict[str, int]:
+        counts: dict[str, int] = {status.value: 0 for status in JobStatus}
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) as cnt FROM jobs GROUP BY status"
+            ).fetchall()
+            for row in rows:
+                counts[row["status"]] = int(row["cnt"])
+        counts["total"] = sum(counts.values())
+        return counts
+
+    @staticmethod
+    def _row_to_job(row: sqlite3.Row) -> QueuedJob:
+        return QueuedJob(
+            job_id=row["job_id"],
+            run_id=row["run_id"],
+            task=TaskSpec.model_validate_json(row["task_json"]),
+            status=JobStatus(row["status"]),
+            priority=int(row["priority"]),
+            attempts=int(row["attempts"]),
+            max_attempts=int(row["max_attempts"]),
+            worker_id=row["worker_id"],
+            lease_expires_at=row["lease_expires_at"],
+            available_at=row["available_at"],
+            source=row["source"],
+            callback_url=row["callback_url"],
+            last_error=row["last_error"],
+            result_status=row["result_status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            completed_at=row["completed_at"],
         )
 
 

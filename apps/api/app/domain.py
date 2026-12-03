@@ -52,6 +52,16 @@ class FailureCategory(str, Enum):
     UNKNOWN = "unknown"
 
 
+class JobStatus(str, Enum):
+    QUEUED = "queued"
+    LEASED = "leased"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    DEAD_LETTER = "dead_letter"
+    CANCELLED = "cancelled"
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,6 +79,9 @@ class TaskSpec(BaseModel):
     model_name: str | None = Field(default=None, max_length=128)
     use_worktree: bool = Field(default=False)
     run_tests: bool = Field(default=False)
+    callback_url: str | None = Field(default=None, max_length=1000)
+    external_source: str | None = Field(default=None, max_length=64)
+    external_session_id: str | None = Field(default=None, max_length=128)
 
 
 class PlanStep(BaseModel):
@@ -184,3 +197,23 @@ class RunCheckpoint(BaseModel):
     worktree_branch: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
+
+
+class QueuedJob(BaseModel):
+    job_id: str
+    run_id: str
+    task: TaskSpec
+    status: JobStatus = Field(default=JobStatus.QUEUED)
+    priority: int = Field(default=5, ge=0, le=10)
+    attempts: int = Field(default=0, ge=0)
+    max_attempts: int = Field(default=3, ge=1, le=20)
+    worker_id: str | None = None
+    lease_expires_at: str | None = None
+    available_at: str | None = None
+    source: str = Field(default="api")
+    callback_url: str | None = None
+    last_error: str | None = None
+    result_status: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    completed_at: str | None = None

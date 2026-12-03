@@ -103,6 +103,14 @@ class AutonomousBotRunner:
                 constraints=task.constraints,
                 expected_files=task.expected_files,
                 max_retries=task.max_retries,
+                mode=task.mode,
+                target_files=task.target_files,
+                model_provider=task.model_provider,
+                model_name=task.model_name,
+                run_tests=task.run_tests,
+                callback_url=task.callback_url,
+                external_source=task.external_source,
+                external_session_id=task.external_session_id,
             )
 
             run = AgentRun(isolated_task, self.registry, self.policy, store=self.store)
